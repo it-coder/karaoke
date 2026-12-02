@@ -7,7 +7,7 @@
 | 曲库扫描（本地 .kpkg） | 已实现 | `lib/data/song_repository.dart` |
 | **WebDAV 导入**（配置 / 列目录 / 下载落盘） | 已实现，**release 包端到端验证通过** | `lib/data/webdav_client.dart`、`lib/data/song_import_service.dart`、`lib/features/library/import_page.dart` |
 | kpkg 解析 / 伴奏提取 | 已实现（Rust） | `../core/src/kpkg.rs` |
-| 词轴逐字高亮 | 已实现（Rust + Flutter） | `../core/src/timeline.rs`、`lib/features/sing/lyrics_view.dart` |
+| 词轴逐字高亮 | 已实现（Rust + Flutter）；排版铺满整屏，当前句放大、唱过的一直金色 | `../core/src/timeline.rs`、`lib/features/sing/lyrics_view.dart` |
 | 基础评分（节奏 + 音准） | 已实现（Rust） | `../core/src/score.rs` |
 | Dart ↔ Rust 桥接 | **flutter_rust_bridge v2（ADR-002 accepted）** | `lib/core/bridge.dart`、`../core/src/api.rs` |
 | 伴奏播放 / 麦克风采集 | 平台骨架（功能可通，延迟不达标） | `android/.../KaraokeAudioPlugin.kt`、`ios/Runner/KaraokeAudioPlugin.swift` |
@@ -54,6 +54,19 @@ AudioTrack 时钟偏差，切回来就不同步。详见 ADR-005「补记」。
   **不要再整页 `setState`**——那是播放中 48% CPU 的来源。
 
 采集用 `startCapture(songPositionMs)`，时间戳以歌曲轴为基准，中途起录不会和歌词错位。
+
+## 歌词排版
+
+`lyrics_view.dart` 把「算位置」和「画」分开了：`layoutLyricSlots()` 是纯函数（`@visibleForTesting`），
+painter 只按 slot 画。改排版先改这个函数，`widget_test.dart` 里 5 项算例守住
+「≥10 行、索引连续、首尾不越界、全部落在可视区」。
+
+- 当前句顶在 `height * 0.33`，向上向下按 `slot(d)` 铺到边界，**行数不写死**；
+  字号档位 `d=0: 34 / d=1: 24 / d≥2: 20`，行高 `58 / 43 / 37`。
+- 语义：唱过 = 金色（0.90→0.55）、当前 = 亮白 + 已唱字金色 + 扫光、未唱 = 白（0.42→0.13）。
+- `lineIndex` 在行间气口会变 `null`，所以锚点由 `StatefulWidget` 记住最近命中的行；
+  `runId` 变化（重唱）时回收到 0。
+- `CustomPaint` 默认不裁剪，外面必须套 `ClipRect`，否则靠边的行会画到进度条上。
 
 ## 目录结构
 
@@ -161,8 +174,25 @@ adb shell run-as com.karaoke.karaoke_mobile \
   cp /data/local/tmp/sample-001.kpkg ./app_flutter/kpkg/
 ```
 
-注意：**点击座标别凭截图比例估算**。截图为 1080×2340，底部三个按钮的图标中心在
-y≈2130，函数按 500 宽目测会把 y 算到 1930，落在歌词区，表现为"点了没反应"。
+注意：**点击座标别凭截图比例估算**。`medium_phone` 模拟器是 1080×2400，演唱页主按钮
+（86dp 圆形）的中心在 **y≈2154**；按截图（展示尺寸 486×1080）目测会把 y 算成 2044，
+正好落在按钮上方的空隙里，表现为"点了没反应"——这一轮又踩了一次。
+
+不想 dump 语义树时，也可以直接对截图取色算 bbox，比目测可靠：
+
+```bash
+python3 - <<'PY'
+from PIL import Image
+im = Image.open('/tmp/shot.png').convert('RGB'); w,h = im.size; px = im.load()
+xs=[];ys=[]
+for y in range(0,h,4):
+    for x in range(0,w,4):
+        r,g,b = px[x,y]
+        if 90<r<150 and 50<g<110 and b>200:   # 0x7C4DFF 主按钮
+            xs.append(x); ys.append(y)
+print('center', (min(xs)+max(xs))//2, (min(ys)+max(ys))//2)
+PY
+```
 
 **正确做法：直接问 uiautomator 要坐标**。Flutter 的 semantics 节点会出现在
 Android 的控件树里，`content-desc` 就是 widget 的语义标签，`bounds` 是物理像素：
