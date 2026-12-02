@@ -1,0 +1,9 @@
+# flutter_rust_bridge v2 代码生成配置（ADR-002）
+# 修改 core/src/api.rs 后，在项目根执行：flutter_rust_bridge_codegen generate
+rust_input: crate::api
+rust_root: core
+dart_root: mobile
+dart_output: mobile/lib/core
+c_output: mobile/ios/Runner/bridge_generated.h
+dart_entrypoint_class_name: KaraokeCore
+dart_format_line_length: 120

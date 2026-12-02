@@ -1,0 +1,125 @@
+# 变更记录
+
+按时间倒序记录，格式约定见 `AGENTS.md` 第 4.5 节。
+
+## [Unreleased]
+
+### 2026-12-02 · Fixed（词轴整首晚 3 秒：在打包期自动对齐，源头解决）
+- **根因：LRC 的时间零点归的是转录用的那条音频，不是打包用的音频。** `karaoke-gen` 的转录器读 `(Padded)` 版（片头带 3 秒「3…2…1…」倒数画面），打包选的伴奏/原唱是正常版，于是整份词轴平移 **3000ms**：伴奏唱到「结局」，屏幕才亮「从靠近」。之前查不出来是因为 `verify.py` 只校验结构（时长一致、词不重叠），「晚 3 秒」和「完全正确」在这些检查上表现一模一样（影响：`packager/src/karaoke_packager/align.py`、`build.py`、`verify.py`）
+- **打包期自动反推偏移**（ADR-012）：从 `lead_vocals` 的逐帧 YIN 取**发声段起点**（先填平 ≤60ms 短空洞），对 ±5000ms/10ms 的候选偏移算「句首能否紧贴起唱点」的平均截断距离，平滑取粗峰后回原始曲线精修；只有 `|X| ≥ 120ms`、代价改善 ≥ 25%、命中句数不下降、且不落搜索边界才采纳。采纳后整份 timeline（行 + 词）一起平移，写入 `manifest.lyrics_offset_ms` 留痕
+- **判据不能用「最近音符」**：音符密度 2.4 个/秒，任意偏移下覆盖率都是 81–84%，目标函数退化成平原。实测用发声段起点后，偏移 0 时 38/42 命中（中位 −28ms、IQR [−118,+97]），−3000 时 **42/42 命中（中位 +2ms、IQR [−53,+57]）**
+- **剔除 `3…2…1…` 装饰行**：文本匹配 `^[\d\s.。…]+$` **且**该行区间发声帧占比 ≤10%（音频里确实没人唱）。第二个条件避免误伤「1234」「365 天」。这类行留着不只是难看——它会把对齐算法拽向 0，也会给按行评分多埋一个必然 0 分的行
+- **自检新增「词轴与音频同源」门禁**：用 `score.json` 的逐帧发声标记统计句首命中率与距离中位，命中率 <40% **且**中位 >150ms 判 error。实测未对齐 25%/362ms、对齐后 70%/12ms，两个指标都拉开数倍，只在都差时报错以免误伤「一行从长音中间开始」
+- `score.py` 把音高越界的帧压成「未发声」（YIN 会在分离残留的低频嗡鸣上锁到 MIDI 1.3 这种荒唐值），新增 `out_of_range_frames` 计数；`verify` 的 `ALIGN_WARN_SHARE` 同时放宽到 45%，避免真实对齐的包被误报
+- **真实事故包端到端复跑**：重建产物目录（音频 + 未对齐 LRC + stem）走新流水线，自动得出 **−3030ms**（真值 −3000，差 30ms 源自近似 stem 的起音抖动），句首距离中位 2ms，自动剔掉 `3... 2... 1...`，首句 17830 → 14830ms，自检零 error 零 warning；`--no-align` 时同一个包被自检直接判 error，门禁有效
+- 测试：打包器 81 → **93 项**（新增 9 项对齐单测 + 3 项端到端：晚 3 秒的包被自动纠正、已对齐的包不被"优化"出偏移、关掉对齐时自检必须拦下）
+- 已知限制：对齐依赖 `lead_vocals`，无 stem 时只能 warning 说明「未做词轴对齐校验」；残余误差约 30ms（20ms 帧栅格 + stem 起音抖动）；**不修上游**——正确做法是转录与 stem 分离用同一条音频
+
+### 2026-12-02 · Added（评分参考数据先落包，评分放到最后做）
+- **kpkg 新增可选 `score.json`**（ADR-011）：逐帧参考音高（MIDI×100，0=未发声）+ 逐帧参考能量（整数 dBFS，-96=静音）+ 逐行/逐词发声锚点（`voiced_ratio` / `onset_ms` / `voiced_ms`）。`manifest.files.score` 为可选字段，`schema_version` 仍为 1。3 分钟曲目原始 98KB / 包内 deflate 后 **24KB**（占 19.5MB 包的 0.12%），打包耗时不变（复用 `pitch.json` 那次 YIN 分析）
+- **只存客观测量，不存评分策略**：容差、权重、难度、调性判定都留给 ADR-006，不进包——否则每次调参都要重打全部曲目。端侧目前**只解析不使用**，`score()` 口径未变（影响：`packager/`、`core/`、`docs/design/`；关联：`sessions/2026-12-02-scoring-reference-data.md`、ADR-011）
+- `pitch.py` 的 `_fix_octave_jumps` 改为 `_octave_shifts`（返回每帧的半音平移量）：同一组修正同时作用于量化音符与音分曲线，避免出现「音符是 C4、曲线是 C5」；`F0Track` 增带 `rms`，`PitchExtraction` 增 `frames`
+- `PitchFrames` 铺成覆盖全曲的矩形栅格（`frame_offset_ms=32` 起、20ms 步长），人声 stem 截尾时按静音补齐并统计 `tail_padded_frames`（>100ms 出 warning），端侧取帧只有 `(t - offset) / frame_ms` 一种情况
+- `verify.py` 新增 score 一致性校验：数组长度 == `frame_count`、帧栅格 20ms、音高/能量不越界、`phrases` 与歌词行数一致且逐行区间对得上、逐词不越行
+- `inspect_kpkg` 打印评分参考摘要（帧数 / 发声帧占比 / 首个有声句的起唱偏移 / 某时刻的 `pitch`+`energy`）
+- 测试：打包器 70 → **81 项**，core 15 → **22 项**；旧包 `dist/tuichu-002.kpkg` 复验通过（仅多一条"无 score.json"warning），确认向后兼容
+
+### 2026-12-01 · Changed（音频底座换 media3 ExoPlayer，阶段 2）
+- **`KaraokeAudioPlugin` 从 `MediaPlayer` 换成 media3 ExoPlayer 双实例**（ADR-005 补记）：伴奏与原唱各一个实例，`load()` 时一起 `prepare()`（异步），切轨只做「取 `currentPosition` → 暂停旧实例 → 对方 `seekTo` → 播放」，不重新解码、不用 `setVolume(0)`。模拟器 release 包实测：点播放 **<1s** 出声（旧实现冻结主线程约 12 秒）、切原唱后扫光字符继续前进无回跳、双向切换正常、退出页面两实例 `release` 重进重新 `Init`（影响：`mobile/android/app/src/main/kotlin/com/karaoke/app/KaraokeAudioPlugin.kt`、`app/build.gradle.kts`）
+- **删掉 `_positionMs += 16` 自增时钟**（P0-5）：新增 `PlaybackClock`，以播放器 `currentPosition` 为唯一权威源，锚点 + 本地单调时钟外推 + 每 200ms 校正（偏差 <80ms 不重置以免高亮回跳）。纯逻辑 9 项单测覆盖（影响：`mobile/lib/services/playback_clock.dart`、`sing_page.dart`）
+- **采集时间基改到歌曲轴**（S4-07）：`startMicrophone` → `startCapture(songPositionMs)`，采样时间戳 = 起录点 + 帧数换算时长；1 分半处起录仍能正常出分（旧实现整体错位）
+- **渲染不再整页 `setState`**（S4-17）：16ms ticker 只写两个 `ValueNotifier`，重建面收窄到 `LyricsView` / `ScorePanel`；播放中进程 CPU **48% → 7~20%**
+- **演唱页出现原唱开关**（S4-19）：包里 `files.vocal` 存在时显示，切轨零重解码；无原唱轨的旧包自动隐藏（已实测）
+- `setSpeed` 接到 `PlaybackParameters(speed, pitch=1.0f)`（S4-06 代码通路），变速不变调由 ExoPlayer 内置 Sonic 保证，**未做主观听测**
+- 移动端测试 40 → **49 项**
+
+### 2026-12-01 · Fixed（构建必须走脚本，别直接 flutter build）
+- **直接 `flutter build apk` 会同时踩两个坑**，本轮排查记录在案：① 仓库在 exFAT 卷上，macOS 给每个新建文件生成 `._*`（AppleDouble），javac 产物旁的 `._Xxx.class` 会被打进 jar 并被 Kotlin 的 ASM 快照读取而抛 `IllegalArgumentException (no error message)`，AGP 资源合并则把 `._drawable-v21` 当目录；② Flutter Gradle 插件会覆盖 `abiFilters`，不带 `-Pdisable-abi-filtering=true` 时 APK 从 19.4MB 涨到 **52.5MB**（多出三个 ABI 的引擎库）。`scripts/build_apk.sh` 本来就把这两件事都处理了（rsync 到 APFS + 该参数），文档补上"不要绕过它"（影响：`mobile/README.md`、`docs/process/sessions/2026-12-01-media3-playback.md`）
+- 改过 `core/` 后忘记重跑 `./scripts/build_android.sh` 会让应用卡在启动页，日志是 `Bad state: Content hash on Dart side (...) is different from Rust side (...)`——frb 的 sanity check，不是播放器问题
+- `test/` 下的 `._*` 会让 `flutter test` 把元数据当测试源码读而整体失败（`Failed to decode data using encoding 'utf-8'`），已清理并记入 README
+
+### 2026-12-01 · Added（原唱 / 导唱轨，阶段 1 数据侧）
+- **kpkg 新增可选原唱轨 `vocal.m4a`**（ADR-010）：上游 `(Original)` 成品混音转 AAC-LC 192k、采样率跟随伴奏；`manifest.files.vocal` 是可选字段，`schema_version` 保持 1（老客户端忽略、新客户端读到 `null` 即隐藏开关）。真实曲目「夏婉安 - 退出」重打包 15.3MB → **19.5MB**，原唱轨与伴奏时长差 **0ms**、能量包络互相关偏移 **0 帧**（影响：`packager/`、`core/`、`docs/design/`；关联：`sessions/2026-12-01-vocal-guide.md`、ADR-010）
+- 打包器新增原唱源探测：`(Original)` 无损 > `(Original)` 有损 > `instrumental + lead_vocals` 现场混音（`amix normalize=0`，否则人声被压掉一半）；`(Padded)` 与 `(With Vocals)` 导出一律排除。**与 pitch 用的纯人声 stem 严格分离**——把纯人声当原唱播，切过去只剩清唱
+- 打包自检新增两轨时长对齐校验：相差 > **100ms** 直接 error，挡的是上游 `(Padded)` 多 3 秒那类错位
+- core 新增 `extract_vocal` 与 `KpkgInfo.vocal_bytes`，提取逻辑泛化为 `extract_entry`；打开包改用 ZIP 中央目录的 `size()` 拿字节数，不再为报个数字把 15MB 伴奏整段读进内存
+- 测试：打包器 56 → **70 项**，core 11 → **15 项**；`inspect_kpkg` 输出新增原唱轨一行
+
+### 2026-12-01 · Verified（WebDAV 在 release 包上端到端跑通）
+- **第一次证明 release 包能自己装歌**：模拟器 `medium_phone`（Android 16 / arm64）+ 本地 WebDAV（`adb reverse tcp:8099`）走完「配置 → 连接 → 列目录 → 下载 15.3MB → 落盘 → 曲库出现 → 演唱页逐字高亮」，全程无 adb push、无电脑。M1 P0-1 达成（影响：docs/product/milestone-1.md；关联：`sessions/2026-12-01-webdav-import.md`）
+- 实测确认：下载后曲库立即出现「退出 / 夏婉安 / 3:03」；播放 22s 后歌词高亮推进到「没想偏偏也轮到了我和你」
+
+### 2026-12-01 · Fixed（端到端验证中暴露）
+- **重进导入页后"已在本地"全部消失**：落盘名是 `<song_id>.kpkg`、远端名是 `tuichu-001.kpkg`，原实现只比文件名且映射只存在内存里，离开页面即丢，用户会反复重下十几 MB。新增 `kpkg/.imported.json` 记「远端名 → song_id」，跨会话可识别；索引损坏或指向的文件已删时安全降级（影响：mobile/lib/data/song_import_service.dart）
+- **"0 个条目"是假信息**：`testConnection` 用 `Depth=0` 只回目录自身，条目数恒为 0，真实是 5 个文件。改 `Depth=1`，文案分三档：`目录为空` / `N 个条目，但没有 .kpkg`（地址填到上一级）/ `N 首可导入`（影响：mobile/lib/data/webdav_client.dart）
+- **播放按钮图标永不变化**：`_controlButton(Icons.play_arrow, '播放/暂停', ...)` 硬编码，点播放后仍是三角。改为 `_isPlaying ? pause : play_arrow` 且标签同步切换
+- **点播放后 UI 无反馈**：原 `_togglePlay` 先 `await` 原生 `prepare()` 再 `setState`，而 `prepare()` 是主线程同步解码（15.7MB FLAC 真机约 12 秒），这期间按钮与歌词完全不动，表现为"点了没反应"。改为先 `setState` 再 `await`，失败回退演示模式（影响：mobile/lib/features/sing/sing_page.dart）
+- 移动端测试 31 → **40 项**（新增连接测试三档断言、索引跨会话/损坏/文件被删三项）
+
+### 2026-12-01 · Added（WebDAV 导入）
+- **应用内 WebDAV 导入通道**（ADR-007 落地）：设置页配置地址/账号/密码 + Depth=1 连通性测试；导入页 PROPFIND 列 `*.kpkg`、单首/全部下载、进度条、失败分类与"去设置"跳转；曲库页加入口与空态引导。至此"上传到应用"成为产品能力，不再依赖 `adb push`（影响：mobile/lib/data、mobile/lib/features、docs/product；关联：`sessions/2026-12-01-webdav-import.md`）
+- 新增 `scripts/dev/webdav_server.py`：标准库实现的最小 WebDAV 联调服务（OPTIONS/PROPFIND/GET/HEAD + Basic 认证 + `--fail` 模拟错误码），无第三方依赖
+- **`AndroidManifest.xml` 补 `INTERNET` 权限**：Flutter 模板只在 debug/profile 的 Manifest 里有，release 包缺失时导入永远失败且无任何提示；同时加 `usesCleartextTraffic="true"` 支持家庭 NAS 的 http
+- 移动端新增 28 项测试（总计 31）：用真实 `HttpServer` 验证 multistatus 三种命名空间前缀、中文名解码、Basic 头、401/403/404/405/500/断网分类、下载内容与进度单调性、HTML 响应拒绝、URL 归一化；导入侧覆盖同 `song_id` 覆盖回滚、探测失败不污染曲库、`.part` 清理
+
+### 2026-12-01 · Fixed（WebDAV 实现中暴露）
+- **普通网页返回 207 且是合法 XML 会被当成空目录**：只校验状态码会得到"连接成功、0 个条目"；改为校验根元素必须是 `multistatus`
+- **`Uri.path` 保留百分号编码**：中文文件名必须走 `pathSegments`，否则去重与显示都会错
+- **下载进度会被 gzip 骗**：服务器压缩时 `content-length` 是压缩后长度，进度提前到 100% 后卡住；下载显式 `Accept-Encoding: identity`
+
+### 2026-12-01 · Fixed（真实产物暴露）
+- **`(Padded)` 伴奏被当作候选**：实测比原始伴奏长整 3 秒（183.409s → 186.409s，视频片头留白），选中则整首词轴晚 3 秒；改为默认排除，只能 `--instrumental` 显式指定
+- **`+BV` 未被识别为带伴唱**：`--selection with-backing` 找不到候选并静默退回 clean；标记集合补 `+bv`
+- **纯净版默认选择被打反**：上游纯净版叫 `(Instrumental <model>).flac`、**没有 `clean` 字样**，旧打分让它与 `+BV` 同分。改为「无伴唱标记即纯净版」
+- **根目录残留旧 `.lrc`**：真实产物里 `lyrics/` 与根目录两份 `.lrc` 内容完全不同（旧版是别的歌），旧打分只差 2 分靠目录顺序定胜负；`lyrics/` 权重 2→6，命中多个时比对内容并点名警告
+- **YIN 八度误判**：真实曲目 448 音符中 18 处 ≥12 半音跳变、3 个 `midi<48` 孤立尖刺（`58→74→58`，60ms）。新增帧级 + 音符级两层修正，跳变 18→6、`midi<48` 3→1（影响：packager/src；关联：`sessions/2026-12-01-real-song-packaging.md`）
+
+### 2026-12-01 · Added
+- 打包器新增「制作信息行丢弃」：`作词/作曲/编曲…` 字幕行默认整行丢弃（`--keep-credits` 保留）。端侧 `score.rs:145` 对无人唱的行给 0 分，真实曲目前 3 行正是倒数与字幕，留着等于给总分埋 2 个必然 0 分；判定只认行首特征词 + 行长 ≤24 字，避免误伤「我想为你作曲写一首歌」。真实曲目 45 行 → 43 行
+- 真实产物 `夏婉安 - 退出` 完成端到端验证：15.3MB kpkg、43 行 338 词、445 音符、覆盖率 0.647，端侧解析通过，真机曲库与演唱页逐字扫光正确（关联：`sessions/2026-12-01-real-song-packaging.md`）
+- 新增 `track_dir_upstream` 测试夹具，复刻上游本地 CLI 命名（`+BV` / `(Padded)` / 残留旧 `.lrc` / `Lead Vocals`）；pytest 39 → 56 项
+
+### 2026-12-01 · Changed
+- ADR-003 决策新增第 9 条（制作信息行丢弃）；ADR-004 决策新增第 9 条（两层八度修正与实测数字）
+- `docs/product/milestone-1.md` 重核：新增 M1-S1-09，S4-02 由 ✅ 降为 ⚠️（真机实测 `prepare()` 阻塞主线程约 12 秒），S4-03 补实测漂移数据（35s 处早约 3s、52s 处早约 2s），总账 11 ✅ / 9 ⚠️ / 22 ❌（42 项），DoD 首条与时间轴校验条勾选
+
+### 2026-12-01 · Added
+- 新增离线打包器 `packager/`（Python + numpy，CLI + 可导入库）：探测式输入兼容云端 job 与本地 CLI 两种目录布局，MidiCo LRC → 词轴（`end_ms` 按 ADR-003 推导，含间奏尾长保护），`lead_vocals` → 自研 YIN 抽取 `pitch.json`（20ms 帧移对齐端侧评分基准），ZIP 组装 + 自检；39 项 pytest 通过，`dist/demo-001.kpkg` 经端侧 `inspect_kpkg` 复核通过（影响：packager/、core/examples、docs/design、docs/product；关联：`sessions/2026-12-01-packager.md`）
+- 新增 `core/examples/inspect_kpkg.rs`：用端侧真实解析器打开 kpkg 并做结构校验，供打包器改动后回归
+
+### 2026-12-01 · Changed
+- ADR-003（词轴 `end_ms` 推导规则）、ADR-004（自研 YIN + 逐音符 + 20ms 栅格）、ADR-007（一期曲库走应用内 WebDAV 整包下载）、ADR-008（`karaoke/packager/` + Python + 探测式输入）转 accepted，决策索引重写；`kpkg-format.md` 同步 end_ms 规则、音高生成参数与 store 策略
+- `docs/product/milestone-1.md` 重核：S1 打包 8 项转 ✅（封面展示仍 ⚠️），总账 11 ✅ / 8 ⚠️ / 22 ❌，P0-2/3 与 P0-4 参考侧标记完成
+
+### 2026-12-01 · Added
+- 明确最终目标与 M1/M2/M3 里程碑划分；新增 `docs/product/milestone-1.md`，按「打包 → 投递 → 曲库 → 演唱 → 工程」五段盘点出 41 项功能点（4 完成 / 7 半成品 / 30 未开始）与 5 个 P0 阻塞项（应用内导入通道、生产级打包器、时间轴 end_ms 规则、真实音高采集与时间基对齐、播放进度同源），并给出 M1 验收标准（影响：AGENTS.md、docs/product、docs/process；关联：`sessions/2026-12-01-milestone1-gap-analysis.md`）
+
+### 2026-12-01 · Fixed
+- 真机验证发现并修复两个阻塞缺陷：① frb 会话参数由 `Arc<KpkgSession>` 改为借用 `&KpkgSession` 并给结构体加 `#[frb(opaque)]`，`open_kpkg` 改按值返回，修复第二次调用抛 `DroppableDisposedException`（原实现每次调用都消费掉 Dart 句柄）；② `AudioService.readPitchSamples` 改从 `List<dynamic>` 手动转换，修复平台通道 `Map<Object?,Object?>` 强转 `TypeError` 导致评分中断，并把插件的 `MissingPluginException` 一并纳入降级（影响：core/src/api.rs、mobile/lib、design/api.md、AGENTS.md；关联：`sessions/2026-12-01-device-verify.md`）
+
+### 2026-12-01 · Added
+- 新增 `scripts/make_sample_kpkg.py`，产出 `dist/sample-001.kpkg`（合成伴奏 FLAC + 5 行词级词轴 + 24 个参考音高），补齐"无真实包无法联调"的空白；新增 3 项 LyricsView widget 测试替换 `flutter create` 遗留模板；补 `flutter_lints` 开发依赖（关联：`sessions/2026-12-01-device-verify.md`）
+
+### 2026-12-01 · Changed
+- 真机（荣耀 9X / Android 10 / arm64-v8a）实测通过：曲库扫描、演唱页渲染、伴奏播放、逐字扫光、录音、评分、release 包复验；`_openSong` 增加 `mounted` 守卫，伴奏临时文件扩展名改为按 manifest 取（影响：mobile/lib/features/sing）
+
+### 2026-12-01 · Added
+- 首次产出可安装 Android APK：工具链迁移到 `~/.sdk`（Flutter / Android SDK），新增 `scripts/build_apk.sh`（APFS 临时目录构建 + `-Pdisable-abi-filtering=true`），`build.gradle.kts` 收敛为 `abiFilters = arm64-v8a`；release 16.9MB / debug 77MB 均含 `lib/arm64-v8a/libkaraoke_core.so`，未做真机验证（影响：AGENTS.md、mobile/、scripts/、dist/；关联：`sessions/2026-12-01-android-build.md`）
+
+### 2026-12-01 · Changed
+- Rust Android 交叉编译 API level 由 35 调整为 24 以对齐 `minSdk`；`scripts/build_android.sh` 新增 SDK 默认路径与 `CC/CXX/AR/LINKER` 显式导出；iOS `Generated.xcconfig` 与 `flutter_export_environment.sh` 同步新 Flutter 路径（影响：core/.cargo、scripts/、mobile/ios）
+
+### 2026-11-30 · Changed
+- ADR-002 转 accepted 并完成桥接迁移：Rust 以 flutter_rust_bridge v2 暴露类型化 API，Dart 侧仅替换 bridge.dart 内部实现（上层三处补 await）；新增 flutter_rust_bridge.yaml、生成物入库、PlatformInt64 跨平台转换；Rust 11 项测试通过、flutter analyze 无 error、临时副本 Web 编译成功（影响：core/、mobile/、design/、AGENTS.md；关联：`sessions/2026-11-30-adr002-frb-migration.md`）
+
+### 2026-11-30 · Added
+- 实现一期手机端主体功能：Rust 核心（kpkg 解析、词轴高亮、评分、C ABI，10 项测试通过）+ Flutter 端源码（曲库、演唱页、逐字歌词、评分面板、平台音频插件骨架）+ 设计文档 kpkg-format.md 与 api.md（影响：core/、mobile/、design/；关联：`sessions/2026-11-30-mobile-phase1.md`）
+
+### 2026-11-30 · Changed
+- ADR-009 转为 accepted：采用纯蓝牙麦克风路径，排除 USB 接收器兜底；新增独立真机验证方案作为二期 Go/No-Go 判据（影响：design/decisions、process/verification；关联：`sessions/2026-11-30-adr009-decision.md`）
+
+### 2026-11-30 · Added
+- 产出 9 份 proposed 状态 ADR，列出一期阻塞项与二期硬约束的待讨论点，并更新决策索引与建议讨论顺序（影响：design/decisions；关联：`sessions/2026-11-30-adr-proposals.md`）
+
+### 2026-11-30 · Added
+- 项目初始化：新建 karaoke 项目，编写 AGENTS.md 与 docs 文档骨架，固化项目定位、已确认需求、Flutter + Rust 技术方案及 AI Coding 开发约定（影响：全项目；关联：`sessions/2026-11-30-project-init.md`）

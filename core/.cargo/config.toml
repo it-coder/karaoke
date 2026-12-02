@@ -1,0 +1,6 @@
+# Android 交叉编译配置。
+# 依赖 scripts/build_android.sh 把 NDK 的 bin 目录加入 PATH。
+
+[target.aarch64-linux-android]
+linker = "aarch64-linux-android24-clang++"
+ar = "llvm-ar"

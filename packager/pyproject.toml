@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "karaoke-packager"
+version = "0.1.0"
+description = "把 karaoke-gen 产物目录打包为端侧可消费的 song.kpkg"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+karaoke-packager = "karaoke_packager.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/karaoke_packager"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
