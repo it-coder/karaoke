@@ -8,11 +8,15 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * 手机端音频插件：伴奏 / 原唱双轨播放 + 麦克风采集。
@@ -37,6 +41,31 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
 
     private var recorder: android.media.AudioRecord? = null
     private var recordingThread: Thread? = null
+
+    /** 试听用的第三个实例，与伴奏 / 原唱完全隔离：试听时那两轨是暂停的。 */
+    private var reviewPlayer: ExoPlayer? = null
+
+    /**
+     * 录音落盘（P0）。
+     *
+     * 采集线程唯一写者，`stopCapture` 会在主线程关文件，故共用一把锁。
+     * 文件按整首时长预分配，没唱到的区间天然是 0（静音）。
+     */
+    private val recordLock = Any()
+    private var recordFile: RandomAccessFile? = null
+    private var recordPath: String? = null
+    private var recordDataBytes = 0L
+
+    /** 已写入的最大结束位置（相对数据区首字节）。提前结束时据此截断，避免长尾静音。 */
+    private var recordWrittenEnd = 0L
+
+    /** 超出预分配长度说明包里的 duration 偏小，记一笔供上层提示。 */
+    @Volatile
+    private var recordTruncated = false
+
+    /** 暂停期间采集线程继续读设备（保持热机），但丢弃数据、不写文件。 */
+    @Volatile
+    private var capturePaused = false
 
     /**
      * 采集线程写、主线程读/清，必须同步。
@@ -153,7 +182,69 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
                 resetCapture(startMs)
                 result.success(null)
             }
+            "beginRecording" -> {
+                val startMs = (call.argument<Number>("songPositionMs") ?: 0).toInt()
+                val durationMs = (call.argument<Number>("durationMs") ?: 0).toInt()
+                beginRecording(startMs, durationMs, result)
+            }
+            "setCapturePaused" -> {
+                capturePaused = call.argument<Boolean>("paused") ?: false
+                result.success(null)
+            }
             "stopCapture" -> stopCapture(result)
+            // ---- 试听（P0.5）-------------------------------------------------
+            "openReview" -> {
+                val path = call.argument<String>("path")
+                if (path == null) {
+                    result.error("NO_PATH", "missing recording path", null)
+                    return
+                }
+                try {
+                    releaseReview()
+                    reviewPlayer = buildPlayer().apply {
+                        setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path))))
+                        prepare()
+                    }
+                    result.success(null)
+                } catch (e: Exception) {
+                    releaseReview()
+                    result.error("REVIEW_FAILED", e.message, null)
+                }
+            }
+            "reviewPlay" -> {
+                val player = reviewPlayer
+                if (player == null) {
+                    result.error("NO_REVIEW", "no recording opened", null)
+                    return
+                }
+                // 播完之后再点播放，从头开始，而不是停在末尾不动。
+                if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                player.play()
+                result.success(null)
+            }
+            "reviewPause" -> {
+                reviewPlayer?.pause()
+                result.success(null)
+            }
+            "reviewSeek" -> {
+                val ms = (call.argument<Number>("positionMs") ?: 0).toLong()
+                reviewPlayer?.seekTo(ms.coerceAtLeast(0))
+                result.success(null)
+            }
+            "reviewSnapshot" -> {
+                val player = reviewPlayer
+                result.success(
+                    mapOf(
+                        "positionMs" to (player?.currentPosition ?: 0L).coerceAtLeast(0L),
+                        "playing" to (player?.isPlaying ?: false),
+                        "ended" to (player?.playbackState == Player.STATE_ENDED),
+                    ),
+                )
+            }
+            "closeReview" -> {
+                releaseReview()
+                result.success(null)
+            }
             "readPitchSamples" -> {
                 // TODO(ADR-005/006): 端侧音高提取（YIN）尚未实现，midi 仍是占位值。
                 // 但 time_ms 已经和歌曲时间轴同源（见 startCaptureInternal）。
@@ -271,7 +362,10 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
      * 评分窗口会整体对不上。
      */
     private fun startCaptureInternal(songPositionMs: Int, result: MethodChannel.Result) {
-        stopCaptureInternal()
+        // 上一次录音若没被取走（换歌、异常中断），这里连带删掉，避免缓存目录堆积。
+        stopCaptureInternal()?.let { stale ->
+            (stale["path"] as? String)?.takeIf { it.isNotEmpty() }?.let { File(it).delete() }
+        }
         try {
             val rate = 44100
             // getMinBufferSize 返回的是**字节数**，读到 ShortArray 里要除以 2，
@@ -301,12 +395,15 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
                     if (read <= 0) continue
                     val consumed = captureFrames
                     captureFrames = consumed + read
+                    val baseMs = captureBaseMs
                     // 取这一块缓冲的中点作为它的时间戳，比用块首或块尾少半个缓冲的偏差。
                     val offsetMs = (consumed + read / 2) * 1000L / rate
-                    samples.add(mapOf("time_ms" to (captureBaseMs + offsetMs).toInt(), "midi" to 60))
+                    samples.add(mapOf("time_ms" to (baseMs + offsetMs).toInt(), "midi" to 60))
                     if (samples.size > MAX_SAMPLES) {
                         synchronized(samples) { if (samples.isNotEmpty()) samples.removeAt(0) }
                     }
+                    // 暂停期间设备照读（保持热机），但这一块不进文件。
+                    if (!capturePaused) writePcm(consumed, baseMs, data, read)
                 }
             }.also { it.start() }
             result.success(null)
@@ -321,19 +418,119 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
      *
      * 暂停期间录音设备无法跟随音频一起停（停了再开有 100–300ms 起录延迟），
      * 所以续播时用这个把基准对齐回歌曲位置，把暂停期间采到的脏数据丢掉。
+     *
+     * 录音文件不需要额外处理：写位置由「基准 + 帧数」算出，基准一挪，
+     * 后续数据自然写到新的歌曲位置上，不会在文件里留下错位的片段。
      */
     private fun resetCapture(songPositionMs: Int) {
         synchronized(samples) { samples.clear() }
         captureFrames = 0L
         captureBaseMs = songPositionMs
+        capturePaused = false
+    }
+
+    /**
+     * 按歌曲时间轴把一块 PCM 稀疏写进预分配的 WAV。
+     *
+     * 不做拼接：写偏移 = 歌曲位置换算的字节数，暂停续播 / 中途起录 / 跳转
+     * 都只是换一个基准，文件里不会出现"接缝"。
+     */
+    private fun writePcm(framesSoFar: Long, baseMs: Int, data: ShortArray, count: Int) {
+        val bytes = ByteArray(count * WavLayout.BYTES_PER_FRAME)
+        ByteBuffer.wrap(bytes)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .asShortBuffer()
+            .put(data, 0, count)
+        synchronized(recordLock) {
+            val file = recordFile ?: return
+            val abs = WavLayout.frameOffsetBytes(baseMs, framesSoFar)
+            val dataOffset = abs - WavLayout.HEADER_SIZE
+            if (dataOffset < 0) return
+            try {
+                if (dataOffset + bytes.size > recordDataBytes) {
+                    // 包里的 duration 比实际音频短：只写放得下的部分，并让上层提示。
+                    recordTruncated = true
+                    val room = (recordDataBytes - dataOffset).toInt()
+                    if (room <= 0) return
+                    file.seek(abs)
+                    file.write(bytes, 0, room)
+                    recordWrittenEnd = maxOf(recordWrittenEnd, dataOffset + room)
+                    return
+                }
+                file.seek(abs)
+                file.write(bytes)
+                recordWrittenEnd = maxOf(recordWrittenEnd, dataOffset + bytes.size)
+            } catch (e: Exception) {
+                // 单块写失败不该让整首歌崩掉：放弃落盘，评分与歌词照常。
+                recordTruncated = true
+            }
+        }
+    }
+
+    /**
+     * 开始落盘。只建文件、不动录音设备——设备在 [startCapture] 时就已打开，
+     * 倒数期间录到的是环境声，不该写进成品。
+     */
+    private fun beginRecording(songPositionMs: Int, durationMs: Int, result: MethodChannel.Result) {
+        var path: String? = null
+        var error: String? = null
+        synchronized(recordLock) {
+            closeRecordFile()
+            try {
+                val dir = File(activity.cacheDir, "recordings")
+                if (!dir.exists() && !dir.mkdirs()) {
+                    error = "无法创建录音目录：${dir.path}"
+                } else {
+                    val file = File(dir, "rec_${System.currentTimeMillis()}.wav")
+                    // duration 缺失时按 5 分钟兜底；写超了会被截断而不是越界。
+                    val dataBytes =
+                        WavLayout.dataBytes(if (durationMs > 0) durationMs else 300_000)
+                    val raf = RandomAccessFile(file, "rw")
+                    raf.setLength(WavLayout.HEADER_SIZE + dataBytes)
+                    raf.seek(0)
+                    raf.write(WavLayout.header(dataBytes))
+                    recordFile = raf
+                    recordPath = file.path
+                    recordDataBytes = dataBytes
+                    recordWrittenEnd = 0
+                    recordTruncated = false
+                    capturePaused = false
+                    captureBaseMs = songPositionMs
+                    captureFrames = 0L
+                    synchronized(samples) { samples.clear() }
+                    path = file.path
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "录音文件创建失败"
+            }
+        }
+        if (path == null) {
+            result.error("RECORD_FAILED", error, null)
+        } else {
+            result.success(path)
+        }
+    }
+
+    private fun closeRecordFile() {
+        try {
+            recordFile?.close()
+        } catch (_: Exception) {
+            // 已经关过或磁盘异常，忽略。
+        }
+        recordFile = null
     }
 
     private fun stopCapture(result: MethodChannel.Result) {
-        stopCaptureInternal()
-        result.success(null)
+        result.success(stopCaptureInternal())
     }
 
-    private fun stopCaptureInternal() {
+    /**
+     * 停止采集并收尾录音文件。
+     *
+     * @return 有录音时返回 `{path, durationMs, bytes, truncated}`，否则 null。
+     */
+    private fun stopCaptureInternal(): Map<String, Any>? {
+        capturePaused = true
         try {
             recorder?.stop()
         } catch (_: IllegalStateException) {
@@ -341,12 +538,72 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
         }
         recorder?.release()
         recorder = null
+        val thread = recordingThread
         recordingThread = null
+        if (thread != null && thread !== Thread.currentThread()) {
+            // 等它退出循环再关文件，避免关掉之后还有一块在写。
+            try {
+                thread.join(400)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        var info: Map<String, Any>? = null
+        synchronized(recordLock) {
+            val raf = recordFile
+            val path = recordPath
+            if (raf != null) {
+                val written = recordWrittenEnd.coerceIn(0L, recordDataBytes)
+                if (written > 0) {
+                    try {
+                        // 提前结束（用户点「结束」）时截掉尾部预分配的静音，
+                        // 否则回放会在唱完后拖几十秒无声。
+                        if (written < recordDataBytes) {
+                            raf.setLength(WavLayout.HEADER_SIZE + written)
+                            raf.seek(0)
+                            raf.write(WavLayout.header(written))
+                        }
+                    } catch (_: Exception) {
+                        // 截断失败不影响已写入的内容。
+                    }
+                    info = mapOf(
+                        "path" to (path ?: ""),
+                        "durationMs" to (written * 1000L /
+                            WavLayout.BYTES_PER_FRAME / WavLayout.SAMPLE_RATE).toInt(),
+                        "bytes" to (written + WavLayout.HEADER_SIZE),
+                        "truncated" to recordTruncated,
+                    )
+                } else if (path != null) {
+                    // 一个字都没写（刚开录就结束），删掉空文件。
+                    File(path).delete()
+                }
+                try {
+                    raf.close()
+                } catch (_: Exception) {
+                    // 忽略
+                }
+            }
+            recordFile = null
+            recordPath = null
+            recordDataBytes = 0
+            recordWrittenEnd = 0
+            recordTruncated = false
+        }
+        return info
+    }
+
+    // ---- 试听 ---------------------------------------------------------------
+
+    private fun releaseReview() {
+        reviewPlayer?.release()
+        reviewPlayer = null
     }
 
     /** Activity 销毁时释放，避免 ExoPlayer 持有解码器泄漏。 */
     fun dispose() {
         stopCaptureInternal()
         releasePlayers()
+        releaseReview()
     }
 }

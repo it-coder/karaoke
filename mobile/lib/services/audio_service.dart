@@ -1,5 +1,44 @@
 import 'package:flutter/services.dart';
 
+/// 一次演唱的现场录音（P0）。
+///
+/// 内容是麦克风原始 PCM 直接落盘的 WAV：外放时必然混有伴奏串音，
+/// 戴耳机时则是干净人声。所以文案要写「现场录音」，不能让用户以为是混音成品。
+class Recording {
+  final String path;
+
+  /// 实际写入的音频时长（不是文件预分配长度）。
+  final int durationMs;
+
+  /// 含 44 字节 WAV 头的文件字节数。
+  final int bytes;
+
+  /// 文件被预分配长度截断过（包里的 duration 偏小）。
+  final bool truncated;
+
+  const Recording({
+    required this.path,
+    required this.durationMs,
+    required this.bytes,
+    this.truncated = false,
+  });
+}
+
+/// 试听播放器的一次状态快照。每 100ms 取一次，驱动的只是进度条与按钮。
+class ReviewSnapshot {
+  final int positionMs;
+  final bool playing;
+  final bool ended;
+
+  const ReviewSnapshot({
+    this.positionMs = 0,
+    this.playing = false,
+    this.ended = false,
+  });
+
+  bool get atEndWithoutPlaying => ended && !playing;
+}
+
 /// 平台音频接口。Android/iOS 原生实现负责伴奏播放与麦克风采集。
 /// 对应 ADR-005：低延迟音频不经过 Dart 层。
 ///
@@ -58,10 +97,71 @@ class AudioService {
   ///
   /// 暂停时录音设备不跟着停（停了再开有 100–300ms 起录延迟），续播时用它
   /// 对齐回歌曲位置，把暂停期间采到的、时间戳已经错位的数据丢掉。
+  ///
+  /// 录音文件不需要额外处理：写位置由「基准 + 帧数」算出，基准一挪，
+  /// 后续数据自然写到正确位置。
   Future<void> resetCapture(int songPositionMs) => _channel.invokeMethod(
       'resetCapture', {'songPositionMs': songPositionMs});
 
-  Future<void> stopCapture() => _channel.invokeMethod('stopCapture');
+  /// 开始落盘，返回 WAV 路径。
+  ///
+  /// 在**真正开唱**时调用，而不是申请麦克风时：倒数那几秒录到的是环境声，
+  /// 不该进成品。设备本身在 [startCapture] 就已热机，这里只建文件。
+  Future<String?> beginRecording(
+    int songPositionMs, {
+    required int durationMs,
+  }) async {
+    return _channel.invokeMethod<String>('beginRecording', {
+      'songPositionMs': songPositionMs,
+      'durationMs': durationMs,
+    });
+  }
+
+  /// 暂停期间停写。设备照读（保持热机），但数据不落盘，
+  /// 否则会在文件里留下一段与歌曲位置对不上的内容。
+  Future<void> setCapturePaused(bool paused) =>
+      _channel.invokeMethod('setCapturePaused', {'paused': paused});
+
+  /// 停止采集并收尾录音文件。没有录到任何内容时返回 null。
+  Future<Recording?> stopCapture() async {
+    final raw =
+        await _channel.invokeMethod<Map<Object?, Object?>>('stopCapture');
+    if (raw == null) return null;
+    final path = raw['path'] as String?;
+    if (path == null || path.isEmpty) return null;
+    return Recording(
+      path: path,
+      durationMs: (raw['durationMs'] as num?)?.toInt() ?? 0,
+      bytes: (raw['bytes'] as num?)?.toInt() ?? 0,
+      truncated: raw['truncated'] == true,
+    );
+  }
+
+  // ---- 试听 ---------------------------------------------------------------
+
+  /// 打开录音准备试听。失败抛 [PlatformException]。
+  Future<void> openReview(String path) =>
+      _channel.invokeMethod('openReview', {'path': path});
+
+  Future<void> reviewPlay() => _channel.invokeMethod('reviewPlay');
+
+  Future<void> reviewPause() => _channel.invokeMethod('reviewPause');
+
+  Future<void> reviewSeek(int positionMs) =>
+      _channel.invokeMethod('reviewSeek', {'positionMs': positionMs});
+
+  Future<ReviewSnapshot> reviewSnapshot() async {
+    final raw = await _channel
+        .invokeMethod<Map<Object?, Object?>>('reviewSnapshot');
+    if (raw == null) return const ReviewSnapshot();
+    return ReviewSnapshot(
+      positionMs: (raw['positionMs'] as num?)?.toInt() ?? 0,
+      playing: raw['playing'] == true,
+      ended: raw['ended'] == true,
+    );
+  }
+
+  Future<void> closeReview() => _channel.invokeMethod('closeReview');
 
   /// 返回原生层提取的音高采样，格式由平台插件按 ADR-006 约定输出。
   ///

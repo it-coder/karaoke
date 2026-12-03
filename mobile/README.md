@@ -55,6 +55,29 @@ AudioTrack 时钟偏差，切回来就不同步。详见 ADR-005「补记」。
 
 采集用 `startCapture(songPositionMs)`，时间戳以歌曲轴为基准，中途起录不会和歌词错位。
 
+## 录音与试听（ADR-013）
+
+采集线程把 PCM **直接落盘**成 WAV（44.1kHz / 单声道 / 16bit），不经过编码器：
+
+- 文件按整首时长**预分配**，写偏移 = `44 + (歌曲位置 × 44.1 + 已采帧数) × 2`。
+  暂停续播 / 中途起录 / 跳转只是换基准，不会在文件里留接缝。
+- 起录点是**真正开唱**那一刻（`beginRecording`），倒数期间设备已热机但不建文件——
+  否则开头会录进环境声。
+- 暂停时 `setCapturePaused(true)`：设备照读，数据不写文件。
+- 收尾按最大已写位置截断并重写头，提前结束不会拖长尾静音。
+- 位置在 `cacheDir/recordings/rec_<时间戳>.wav`，**离开页面即删**；重唱前删上一遍。
+  落盘失败不影响评分，结果页不显示「回放」并提示。
+
+试听是**第三个** ExoPlayer 实例（`openReview / reviewPlay / reviewPause / reviewSeek /
+reviewSnapshot / closeReview`），与伴奏、原唱完全隔离。面板 `review_sheet.dart` 每 100ms
+取一次 `reviewSnapshot`，只驱动进度条与按钮。
+
+> 回放是**现场录音**，不是混音成品：外放时麦克风会拾到伴奏，戴耳机则是干声。
+> 面板里明确写了这一点，别让用户以为是混音做坏了。
+
+字节布局在 `core/.../WavLayout.kt`，是纯函数，`./gradlew :app:testDebugUnitTest` 5 项覆盖
+偏移、头字段与负值夹取——偏移错半秒从听感上几乎发现不了，必须靠单测锁住。
+
 ## 歌词排版
 
 `lyrics_view.dart` 把「算位置」和「画」分开了：`layoutLyricSlots()` 是纯函数（`@visibleForTesting`），

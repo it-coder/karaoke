@@ -57,6 +57,10 @@ dependencies {
     // （15MB FLAC 实测冻结主线程约 12s），且切轨必须重新 prepare，
     // 无法支撑演唱中随时切原唱。详见 ADR-005「播放底座」一节。
     implementation("androidx.media3:media3-exoplayer:1.5.1")
+
+    // 录音 WAV 的字节布局是纯计算（偏移 / 头），用 JVM 单测就能锁住，
+    // 不需要跑模拟器。写错位置只会让回放"人声有点飘"，很难靠听发现。
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

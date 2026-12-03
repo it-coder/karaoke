@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+### 2026-12-03 · Fixed（结果页没盖住底部控制区）
+- **症状**：唱完出分后，结果层只铺在歌词区里，底部「伴唱 / 结束」还露在外面——用户能点到已经失效的开关，视觉上也像"没唱完"（影响：`mobile/lib/features/sing/sing_page.dart`）
+- **改法**：结果层从歌词区的 `Stack` 提到页面级 `Stack`，`Positioned.fill` 连表头、进度条、控制区一起盖住；外层 `GestureDetector(behavior: opaque)` 吃掉下层点击，避免误触。内容包 `SafeArea` + `SingleChildScrollView`，矮屏 / 横屏不再溢出
+- **顺带**：表头被盖住后看不出是哪首，结果页顶部补回歌名；三种收尾文案（未计分 / 未评分 / 正常出分）抽成 `ResultSummary.from`，结果层独立为 `result_overlay.dart`，`sing_page` 只负责算分和传回调
+- 测试：Flutter 87 → **95 项**（`result_overlay_test` 8 项：三态文案、评价分档、整页尺寸、点击不穿透、无录音时隐藏「回放」、小屏不溢出、重唱 / 返回回调）
+
+### 2026-12-03 · Added（演唱录音落盘 + 结束试听，ADR-013）
+- **采集线程直接落盘 WAV**（44.1kHz / 单声道 / 16bit），不再"只取一个采样点就丢弃"（影响：`android/.../KaraokeAudioPlugin.kt`、新增 `WavLayout.kt`）
+- **按歌曲时间轴稀疏写**：文件按整首时长预分配，写偏移 = `44 + (歌曲位置 × 44.1 + 已采帧数) × 2`。暂停 / 续播 / 中途起录 / 跳转只换基准，文件里不会留接缝，也不需要事后拼接
+- **起录点后移到真正开唱**：设备在倒数前已热机（`startCapture`），但文件在伴奏起播时才建（`beginRecording`）——倒数期间录到的是环境声，不该进成品
+- **暂停停写**：新增 `setCapturePaused`，暂停时设备照读、数据不落盘；续播 `resetCapture` 同时恢复写入
+- **收尾截断**：按最大已写位置重写 WAV 头并截断，提前结束不会在回放里拖几十秒静音；落盘失败不打断演唱，结果页自动隐藏「回放」并提示
+- **试听**：结果页新增「回放录音」→ `review_sheet.dart` 底部面板，独立的第三个 ExoPlayer 实例，100ms 轮询进度，支持播放/暂停/拖动，面板注明"现场录音、未与伴奏混音"
+- **文件生命周期跟页面走**：`cacheDir/recordings/rec_<ts>.wav`，重唱前删上一遍，离开页面即删（不持久化，P2 才做作品）
+- **验证**：模拟器实跑——唱 37 秒结束，回放总长 **0:37**；重唱后「唱 8s → 暂停 3s → 继续 5s → 结束」回放总长 **0:22**（暂停没有拉长文件，证明确实停写且基准重置正确）；进度 0:02→0:06 实时推进
+- 测试：Flutter 77 → **87 项**（`audio_service_test` 4 + `review_sheet_test` 6）、Kotlin 新增 **5 项**（`WavLayoutTest`，偏移/头字段/负值夹取）；`flutter analyze` 0 error/warning
+
 ### 2026-12-02 · Fixed（WebDAV 导入空列表说不清原因）
 - **症状**：接坚果云后导入页显示"远端目录里没有 .kpkg"，用户无法判断是目录空、地址填到了上一级、还是文件名被改了后缀（影响：`mobile/lib/features/library/import_page.dart`）
 - **原因**：页面把远端条目 `where(isKpkg)` 之后才存进 state，非 kpkg 条目全部丢弃，空态只剩一句结论，没有任何可自查的信息；另外 `Depth: 1` 只列当前层，kpkg 在子目录时必然为空却毫无提示

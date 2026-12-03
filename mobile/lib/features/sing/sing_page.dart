@@ -8,6 +8,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:karaoke_mobile/core/bridge.dart';
 import 'package:karaoke_mobile/core/models.dart';
 import 'package:karaoke_mobile/features/sing/lyrics_view.dart';
+import 'package:karaoke_mobile/features/sing/result_overlay.dart';
+import 'package:karaoke_mobile/features/sing/review_sheet.dart';
 import 'package:karaoke_mobile/features/sing/score_panel.dart';
 import 'package:karaoke_mobile/features/sing/sing_session.dart';
 import 'package:karaoke_mobile/services/audio_service.dart';
@@ -67,6 +69,9 @@ class _SingPageState extends State<SingPage> {
 
   /// 上一次收尾是否真的采到了数据（决定结果页显示分数还是「未计分」）。
   bool _scored = false;
+
+  /// 本次演唱的现场录音。为空表示没录（仅跟唱、无麦权限、或落盘失败）。
+  Recording? _recording;
 
   bool _syncing = false;
   bool _finishing = false;
@@ -320,10 +325,51 @@ class _SingPageState extends State<SingPage> {
       } catch (_) {
         _micReady = false;
       }
+      // 落盘从真正开唱这一刻起：倒数期间录到的是环境声，不该进成品。
+      await _beginRecording();
     }
     _clock.start(0);
     if (mounted) setState(() {});
     _startScoreTicker();
+  }
+
+  /// 开一条新的录音文件（P0）。
+  ///
+  /// 失败不打断演唱：录音只是附加能力，落不了盘照样能评分、能看歌词。
+  Future<void> _beginRecording() async {
+    if (!_micReady) return;
+    await _discardRecording();
+    try {
+      final path = await _audio.beginRecording(0, durationMs: _durationMs);
+      if (path == null) return;
+      // 文件名与时长要等收尾才知道，这里只记路径，结果页用的是 stop 的返回值。
+      _recordingPath = path;
+    } catch (_) {
+      // 平台不支持或磁盘满：静默降级，结果页不显示「回放」。
+      _recordingPath = null;
+    }
+  }
+
+  /// 当前录音文件的路径。与 [Recording] 分开是因为收尾前只有路径。
+  String? _recordingPath;
+
+  /// 删掉上一遍的录音。重唱时调用，避免缓存目录堆积。
+  Future<void> _discardRecording() async {
+    _setIfMounted(() => _recording = null);
+    final path = _recordingPath ?? _recording?.path;
+    _recordingPath = null;
+    if (path == null) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // 文件已删或正在被播放器占用，忽略。
+    }
+  }
+
+  /// 只在仍挂载时更新状态，避免收尾阶段的生命周期竞争。
+  void _setIfMounted(VoidCallback fn) {
+    if (mounted) setState(fn);
   }
 
   /// 演唱中每秒把已采到的音高送进评分，句末就能看到分。
@@ -403,8 +449,12 @@ class _SingPageState extends State<SingPage> {
         // 忽略：播放器可能已释放
       }
     }
-    // 这里不动采集：暂停期间录到的声音没有意义，但重开设备要 100–300ms，
+    // 这里不动采集设备：暂停期间录到的声音没有意义，但重开设备要 100–300ms，
     // 统一在续播时用 resetCapture 把基准挪回来并清掉这段脏数据。
+    // 录音文件则显式停写——设备照读，但那段时间不属于歌曲位置。
+    if (_micReady) {
+      unawaited(_audio.setCapturePaused(true).catchError((_) {}));
+    }
     _lastPausePosition = position;
   }
 
@@ -450,6 +500,7 @@ class _SingPageState extends State<SingPage> {
     }
     if (mounted) setState(_session.finish);
 
+    Recording? recorded;
     if (_micReady) {
       try {
         // 收尾时再补一次，避免最后不到一秒的采样丢掉。
@@ -458,7 +509,8 @@ class _SingPageState extends State<SingPage> {
         // 忽略：已有累积的采样仍然可用
       }
       try {
-        await _audio.stopCapture();
+        // 返回值是落盘的现场录音（P0）。没录到东西时为 null。
+        recorded = await _audio.stopCapture();
       } catch (_) {
         // 忽略
       }
@@ -481,18 +533,47 @@ class _SingPageState extends State<SingPage> {
     setState(() {
       _scores = scores;
       _scored = _samples.isNotEmpty;
+      _recording = recorded;
+      _recordingPath = recorded?.path;
       _position.value = endPosition;
       if (handle != null) {
         _render.value = _bridge.render(handle, endPosition);
       }
       _finishing = false;
     });
+    if (recorded == null && _samples.isNotEmpty) {
+      // 有麦有采样但没落成文件：说明写盘失败，别让用户以为点了回放没反应。
+      _showMessage('本次录音未能保存，无法回放');
+    } else if (recorded?.truncated == true) {
+      _showMessage('录音超出包时长，回放尾部可能被截断');
+    }
     if (!_scored) _showMessage('没有采到麦克风数据，本次不计分');
   }
 
   Future<void> _restart() async {
     if (_session.stage != SingStage.finished) return;
     await _start();
+  }
+
+  /// 打开现场录音试听（P0.5）。
+  ///
+  /// 伴奏在收尾时已经暂停，试听用的是独立的第三个播放器实例，
+  /// 不共用 `_audio` 的伴奏/原唱槽位，因此不会把演唱状态搅乱。
+  Future<void> _openReview() async {
+    final rec = _recording;
+    if (rec == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ReviewSheet(audio: _audio, recording: rec),
+    );
+    // 面板关闭后释放试听实例，避免它在下次打开前一直占着解码器。
+    try {
+      await _audio.closeReview();
+    } catch (_) {
+      // 已关闭或平台不支持，忽略。
+    }
   }
 
   // ---- 时钟 ---------------------------------------------------------------
@@ -564,7 +645,20 @@ class _SingPageState extends State<SingPage> {
     _position.dispose();
     _render.dispose();
     // 不释放播放器会一直占着解码器与音频输出。
-    unawaited(_audio.stopCapture().catchError((_) {}));
+    unawaited(_audio.closeReview().catchError((_) {}));
+    // 采集收尾可能刚产出一个录音文件，但页面已经离开、没有回放机会，直接删。
+    unawaited(() async {
+      try {
+        final rec = await _audio.stopCapture();
+        final path = rec?.path ?? _recording?.path ?? _recordingPath;
+        if (path != null) {
+          final file = File(path);
+          if (await file.exists()) await file.delete();
+        }
+      } catch (_) {
+        // 文件已删或磁盘异常，忽略。
+      }
+    }());
     unawaited(_audio.release().catchError((_) {}));
     final handle = _handle;
     if (handle != null) _bridge.close(handle);
@@ -592,47 +686,55 @@ class _SingPageState extends State<SingPage> {
             stops: [0.0, 0.38, 1.0],
           ),
         ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              _header(),
-              Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-                child: ValueListenableBuilder<int>(
-                  valueListenable: _position,
-                  builder: (_, position, __) =>
-                      ScorePanel(scores: _scores, positionMs: position),
-                ),
-              ),
-              _progressBar(),
-              if (stage.isActive || stage == SingStage.countdown)
-                if (_vocalEnabled || !_micReady) _statusBanner(stage),
-              Expanded(
-                child: Stack(
-                  children: [
-                    // 直接把 notifier 交给歌词层：扫光推进由 painter 自己监听
-                    // 重绘，不再每 16ms 重建一次这里整棵子树。
-                    LyricsView(
-                      lines: _lines,
-                      render: _render,
-                      runId: _runId,
+        child: Stack(
+          children: [
+            SafeArea(
+              child: Column(
+                children: [
+                  _header(),
+                  Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: _position,
+                      builder: (_, position, __) =>
+                          ScorePanel(scores: _scores, positionMs: position),
                     ),
-                    if (stage == SingStage.preparing) _preparingOverlay(),
-                    if (stage == SingStage.countdown) _countdownOverlay(),
-                    if (stage == SingStage.finished) _resultOverlay(),
-                  ],
-                ),
+                  ),
+                  _progressBar(),
+                  if (stage.isActive || stage == SingStage.countdown)
+                    if (_vocalEnabled || !_micReady) _statusBanner(stage),
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        // 直接把 notifier 交给歌词层：扫光推进由 painter 自己监听
+                        // 重绘，不再每 16ms 重建一次这里整棵子树。
+                        LyricsView(
+                          lines: _lines,
+                          render: _render,
+                          runId: _runId,
+                        ),
+                        if (stage == SingStage.preparing) _preparingOverlay(),
+                        if (stage == SingStage.countdown) _countdownOverlay(),
+                      ],
+                    ),
+                  ),
+                  if (!_nativeAvailable)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 4),
+                      child: Text('演示模式：本地时钟驱动歌词',
+                          style:
+                              TextStyle(color: Colors.white38, fontSize: 12)),
+                    ),
+                  _controls(stage),
+                ],
               ),
-              if (!_nativeAvailable)
-                const Padding(
-                  padding: EdgeInsets.only(bottom: 4),
-                  child: Text('演示模式：本地时钟驱动歌词',
-                      style: TextStyle(color: Colors.white38, fontSize: 12)),
-                ),
-              _controls(stage),
-            ],
-          ),
+            ),
+            // 结果页盖住整页：表头、进度条、底部「伴唱 / 结束」一起收走。
+            // 之前它只铺在歌词区里，结果页下面还露着一排控制按钮，
+            // 用户能点到已失效的伴唱开关，看着也像没结束。
+            if (stage == SingStage.finished) _resultOverlay(),
+          ],
         ),
       ),
     );
@@ -847,81 +949,25 @@ class _SingPageState extends State<SingPage> {
     );
   }
 
+  /// 结果页：整页接管。
+  ///
+  /// 早先它只铺在歌词区里，底部「伴唱 / 结束」还露在外面——用户能点到已经失效
+  /// 的开关，视觉上也像"还没唱完"。现在作为整页覆盖层，表头、进度条、控制区
+  /// 一起收走，只剩分数与三个出口。
   Widget _resultOverlay() {
     final sung = _sungScores();
-    final average = _averageScore(sung);
-    // 三种收尾：没开麦、开了麦但一句都没唱完、正常出分。
-    final String scoreText;
-    final String subtitle;
-    if (!_scored) {
-      scoreText = '未计分';
-      subtitle = '没有采到麦克风数据，本次只跟唱不计分';
-    } else if (sung.isEmpty) {
-      scoreText = '未评分';
-      subtitle = '还没唱完一句，没有可评分的内容';
-    } else {
-      scoreText = '$average';
-      subtitle = _comment(average);
-    }
-    final isNumber = _scored && sung.isNotEmpty;
     return Positioned.fill(
-      // 用与页面同一套渐变收尾，避免在进度条下方留一道平涂色的接缝。
-      child: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xFF161B29), Color(0xFF0D0F17)],
-          ),
+      child: ResultOverlay(
+        title: widget.song.title,
+        summary: ResultSummary.from(
+          scored: _scored,
+          sungCount: sung.length,
+          average: _averageScore(sung),
         ),
-        child: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('本次得分',
-                  style: TextStyle(color: Colors.white54, fontSize: 13)),
-              const SizedBox(height: 6),
-              Text(
-                scoreText,
-                style: TextStyle(
-                  fontSize: isNumber ? 64 : 26,
-                  fontWeight: FontWeight.w700,
-                  color: const Color(0xFFFFD54F),
-                  height: 1.2,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                subtitle,
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-              if (isNumber) ...[
-                const SizedBox(height: 6),
-                Text(
-                  '已唱 ${sung.length} 句 · 平均 ${average} 分',
-                  style: const TextStyle(color: Colors.white38, fontSize: 12),
-                ),
-              ],
-              const SizedBox(height: 22),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: _restart,
-                    icon: const Icon(Icons.replay, size: 18),
-                    label: const Text('重唱'),
-                  ),
-                  const SizedBox(width: 12),
-                  FilledButton.icon(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.library_music, size: 18),
-                    label: const Text('返回曲库'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+        hasRecording: _recording != null,
+        onReview: _openReview,
+        onRestart: _restart,
+        onExit: () => Navigator.of(context).pop(),
       ),
     );
   }
@@ -939,13 +985,6 @@ class _SingPageState extends State<SingPage> {
     if (scores.isEmpty) return 0;
     final sum = scores.fold<double>(0, (acc, s) => acc + s.total);
     return ((sum / scores.length) * 100).round();
-  }
-
-  String _comment(int score) {
-    if (score >= 90) return '稳得像是原唱本人';
-    if (score >= 75) return '唱得不错，尾音再稳一点';
-    if (score >= 60) return '基本跟上了，多练两遍';
-    return '先把调找回来，再来一次';
   }
 
   Widget _controls(SingStage stage) {
