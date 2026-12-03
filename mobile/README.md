@@ -68,6 +68,57 @@ painter 只按 slot 画。改排版先改这个函数，`widget_test.dart` 里 5
   `runId` 变化（重唱）时回收到 0。
 - `CustomPaint` 默认不裁剪，外面必须套 `ClipRect`，否则靠边的行会画到进度条上。
 
+## 绘制性能
+
+扫光是 60fps 的活，所以 `lyrics_view.dart` 的结构是按「每帧只碰一行」设计的，
+改动时别退回「一个画布画全屏」：
+
+1. **只订阅不重建**。`LyricsView` 收的是 `ValueListenable<RenderState>`，不是
+   一份快照。扫光推进只触发 painter 重绘（`CustomPainter(repaint: ...)`），
+   widget 树不动；只有换句（锚点变）才 `setState` 一次。
+   之前传快照 + `RenderState` 没实现 `==`，`shouldRepaint` 每帧恒真。
+2. **两层画布**。静态层画除当前句外的所有行，`shouldRepaint` 比 `layoutLyricSlots`
+   的结果；当前层**收缩到一行高**（`Positioned(top: slot.top - 20, height: 58 + 40)`）
+   再套 `RepaintBoundary`。收缩这一步不能省：铺满整块区域时虽然只画一行字，
+   但每帧仍要重新光栅化整块离屏 surface，实测 raster 反而从 2.4ms 涨到 4.6ms。
+3. **按行算边缘渐隐**（`edgeFadeFor`），替换掉整屏 `ShaderMask` 的那次全屏
+   `saveLayer`。只有真落在渐隐带里的两三行才走局部 `saveLayer`。
+4. **文本排版缓存键用行索引**（`_TextCache`），不是「文本+字号+颜色」拼的字符串——
+   后者每帧给每个字拼一次 key，纯 CPU 浪费。换歌、改窗口宽度时整体失效。
+
+实测（模拟器 1080×2400，release，同曲目同 30 秒）：
+
+| 指标 | 优化前 | 优化后 |
+| --- | --- | --- |
+| build p50 | 0.56 ms | **0.22 ms** |
+| build p95 | 1.03 ms | **0.61 ms** |
+| raster p50 | 2.39 ms | 2.40 ms |
+| raster p95（窗口均值） | 7.26 ms | **4.61 ms** |
+| span p95（窗口均值） | 11.88 ms | **6.64 ms** |
+| jank | 0.61% | **0.48%** |
+
+Rust 侧不是瓶颈：`render_state` 整首 11464 帧合计 0.8ms（约 70ns/帧），
+打开包 0.5–13ms，评分 0.8ms。`active_line_index` 已改成二分（9.3 → 4.5 ns/次），
+为的是行数增长时不悄悄变慢。
+
+### 怎么复测
+
+```bash
+# 1. 打探针包（默认包不含探针，零开销）
+FLUTTER_ARGS="--dart-define=PERF_LOG=true" SUFFIX=-perf ./scripts/build_apk.sh release
+# 2. 自动装机、进歌、唱 30 秒、汇总
+DUR=30 ./scripts/perf_run.sh
+```
+
+`perf_run.sh` 会打出关键路径（`open_kpkg` / `extract_tracks` / `player_load` /
+`score` / `library_scan`）与每 120 帧一个窗口的 p50/p95/max。
+坐标默认对应 1080×2400 模拟器（曲库第一首 y=573、主按钮 y=2154），换设备先量一次。
+
+Rust 侧的微基准：`cd core && cargo run --release --example bench_hot -- ../dist/<song>.kpkg`。
+
+注意 `dumpsys gfxinfo` 在 Flutter 上恒为 0 帧（画面在独立 SurfaceView 上），
+别拿它当指标；`SurfaceFlinger --latency` 要精确 layer 名，模拟器上也不稳。
+
 ## 目录结构
 
 ```
@@ -261,6 +312,34 @@ python3 scripts/dev/webdav_server.py --dir dist --port 8099 --fail 401
 
 失败的提示都带下一步动作：401/403 引导去改配置，404 提示目录名，405 提示地址可能不是
 WebDAV（群晖 5005、坚果云 `dav.jianguoyun.com/dav`），证书错误建议改 http 或配置 CA。
+
+### 云盘（坚果云等）的限制与目录语义
+
+坚果云地址是 `https://dav.jianguoyun.com/dav/`，用户名填注册邮箱，密码必须是
+「应用密码」（账户信息 → 安全选项 → 第三方应用管理），填登录密码会直接 401。
+官方三条硬限制（2026-12 核对）：
+
+| 项 | 限制 | 对本项目的影响 |
+|---|---|---|
+| 单文件上传 | 默认 500 MB | kpkg 一般 15~30 MB，无影响 |
+| 请求频率 | 免费版 600 次 / 30 分钟，付费 1500 次 | 进导入页 1 次 PROPFIND、每首 1 次 GET，正常用远够；连续狂刷刷新才会 429 |
+| 单次列目录 | 750 个条目，超出需分页 | 曲库规模远小于此；**当前客户端不分页**，目录超 750 项会漏 |
+
+**扩展名没有黑名单**：`.kpkg` 是自定义后缀，坚果云既不拦也不要求白名单。
+
+真正常见的"看不到 kpkg"是目录语义问题——`PROPFIND Depth: 1` 只列**当前这一层**。
+填根地址 `https://dav.jianguoyun.com/dav/` 只能看到根下的文件夹（如 `dist/`），
+kpkg 放在子目录里就看不见。地址要填到真正放包的那一层，例如
+`https://dav.jianguoyun.com/dav/dist`。
+
+排查顺序：
+
+1. 设置页「测试连接」看摘要：`目录为空` = 路径空或填到了空目录；
+   `N 个条目，但没有 .kpkg` = 地址大概率是上一级；
+2. 导入页空态会直接列出远端实际内容（子目录名、文件名、疑似后缀不对的文件）；
+3. 确认文件在坚果云**网页版**可见——客户端可能还在同步；
+4. 确认文件名以 `.kpkg` 结尾，`xxx.kpkg.zip` / `xxx.kpkg (1)` 都不算。
+
 
 iOS（静态库，需在 Xcode 中链接）：
 

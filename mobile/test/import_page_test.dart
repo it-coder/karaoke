@@ -65,6 +65,37 @@ WebDavEntry _entry(String name, {int size = 1024}) => WebDavEntry(
       isCollection: false,
     );
 
+WebDavEntry _dir(String name) => WebDavEntry(
+      name: name,
+      uri: Uri.parse('http://fake.local/$name/'),
+      sizeBytes: 0,
+      isCollection: true,
+    );
+
+/// 准备一个"地址已配置、远端条目由参数决定"的导入页。
+Widget _page(List<WebDavEntry> entries, Directory temp) {
+  SharedPreferences.setMockInitialValues({
+    'webdav.base_url': 'http://fake.local',
+  });
+  return MaterialApp(
+    home: ImportPage(
+      // 同一个测试里换一批远端条目重 pump 时，没有 key 会复用旧 State，
+      // 页面仍显示上一次的结果。
+      key: UniqueKey(),
+      clientFactory: (_) => _FakeClient(entries: entries),
+      serviceFactory: (downloader) => SongImportService(
+        downloader: downloader,
+        probe: (_) async => const KpkgProbeInfo(
+          songId: 'unused',
+          title: 'unused',
+          durationMs: 0,
+        ),
+        directory: temp,
+      ),
+    ),
+  );
+}
+
 void main() {
   testWidgets('未配置时给出引导，而不是空白列表', (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -190,5 +221,50 @@ void main() {
       temp.listSync().whereType<File>().where((f) => f.path.endsWith('.kpkg')),
       isEmpty,
     );
+  });
+
+  // 下面三条锁住"空列表要能自证原因"。之前只显示一句"没有 .kpkg"，
+  // 用户分不清是目录空、放错目录、还是后缀被改过。
+  testWidgets('目录空与"有文件但没有 kpkg"给不同提示', (tester) async {
+    final empty = Directory.systemTemp.createTempSync('import_page_empty');
+    addTearDown(() => empty.deleteSync(recursive: true));
+
+    await tester.pumpWidget(_page(const [], empty));
+    await _pumpFrames(tester);
+    expect(find.text('远端目录是空的'), findsOneWidget);
+    expect(find.text('这个目录里没有 .kpkg'), findsNothing);
+
+    final temp = Directory.systemTemp.createTempSync('import_page_nokpkg');
+    addTearDown(() => temp.deleteSync(recursive: true));
+    await tester.pumpWidget(_page([_entry('notes.txt')], temp));
+    await _pumpFrames(tester);
+    expect(find.text('这个目录里没有 .kpkg'), findsOneWidget);
+    expect(find.textContaining('notes.txt'), findsOneWidget);
+  });
+
+  testWidgets('只有子目录时，直接给出应该填的地址', (tester) async {
+    // 最常见的踩坑：kpkg 放在下级目录，而 Depth=1 只列当前层。
+    final temp = Directory.systemTemp.createTempSync('import_page_subdir');
+    addTearDown(() => temp.deleteSync(recursive: true));
+
+    await tester.pumpWidget(_page([_dir('曲库'), _entry('readme.txt')], temp));
+    await _pumpFrames(tester);
+
+    expect(find.textContaining('2 项'), findsOneWidget);
+    expect(find.textContaining('曲库/'), findsOneWidget);
+    expect(find.textContaining('http://fake.local/曲库'), findsOneWidget);
+  });
+
+  testWidgets('后缀被改过时点名提示，而不是只说没有 kpkg', (tester) async {
+    final temp = Directory.systemTemp.createTempSync('import_page_suffix');
+    addTearDown(() => temp.deleteSync(recursive: true));
+
+    await tester.pumpWidget(
+      _page([_entry('退出-8f2f99cd.kpkg.zip')], temp),
+    );
+    await _pumpFrames(tester);
+
+    expect(find.textContaining('后缀不对'), findsOneWidget);
+    expect(find.textContaining('退出-8f2f99cd.kpkg.zip'), findsOneWidget);
   });
 }

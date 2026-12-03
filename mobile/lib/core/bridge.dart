@@ -137,6 +137,11 @@ class KaraokeBridge {
       );
 
   /// 保持与上一版一致的 JSON 形状，避免改动 SongInfo 与演唱页的模拟采样逻辑。
+  ///
+  /// 这里**不再展开 timeline 与 pitch**：调用方（曲库、演唱页）只读 manifest
+  /// 与字节数，逐行歌词由 [lines] 单独给出。之前每打开一首歌都会把 42 行 /
+  /// 337 词的每个字段重新包成 Map 存进 `_infos`，既是开歌时的一次全量遍历，
+  /// 也让这些副本常驻内存——重复数据，删掉不影响任何调用方。
   Map<String, dynamic> _toInfoJson(frb.KpkgInfo info, String path) => <String, dynamic>{
         'manifest': <String, dynamic>{
           'schema_version': info.manifest.schemaVersion.toInt(),
@@ -155,41 +160,9 @@ class KaraokeBridge {
             'cover': info.manifest.files.cover,
           },
         },
-        'timeline': <String, dynamic>{
-          'lines': info.timeline.lines
-              .map(
-                (l) => <String, dynamic>{
-                  'start_ms': l.startMs.toInt(),
-                  'end_ms': l.endMs.toInt(),
-                  'text': l.text,
-                  'translation': l.translation,
-                  'words': l.words
-                      .map(
-                        (w) => <String, dynamic>{
-                          'start_ms': w.startMs.toInt(),
-                          'end_ms': w.endMs.toInt(),
-                          'text': w.text,
-                        },
-                      )
-                      .toList(),
-                },
-              )
-              .toList(),
-        },
-        'pitch': info.pitch == null
-            ? null
-            : <String, dynamic>{
-                'notes': info.pitch!.notes
-                    .map(
-                      (n) => <String, dynamic>{
-                        'start_ms': n.startMs.toInt(),
-                        'end_ms': n.endMs.toInt(),
-                        'midi': n.midi,
-                        'confidence': n.confidence,
-                      },
-                    )
-                    .toList(),
-              },
+        'line_count': info.timeline.lines.length,
+        'has_pitch': info.pitch != null,
+        'has_score': info.score != null,
         'accompaniment_bytes': info.accompanimentBytes.toInt(),
         'vocal_bytes': info.vocalBytes?.toInt(),
         'source_path': info.sourcePath.isEmpty ? path : info.sourcePath,

@@ -11,6 +11,7 @@ import 'package:karaoke_mobile/features/sing/lyrics_view.dart';
 import 'package:karaoke_mobile/features/sing/score_panel.dart';
 import 'package:karaoke_mobile/features/sing/sing_session.dart';
 import 'package:karaoke_mobile/services/audio_service.dart';
+import 'package:karaoke_mobile/services/perf_probe.dart';
 import 'package:karaoke_mobile/services/playback_clock.dart';
 
 /// 演唱页。
@@ -92,7 +93,9 @@ class _SingPageState extends State<SingPage> {
   // ---- 打开与准备 ---------------------------------------------------------
 
   Future<void> _openSong() async {
+    final openSpan = PerfProbe.start('open_kpkg');
     final handle = await _bridge.open(widget.song.filePath);
+    openSpan.done();
     if (!mounted) return;
     if (handle <= 0) {
       _showMessage('无法打开歌曲文件');
@@ -129,6 +132,7 @@ class _SingPageState extends State<SingPage> {
         ? null
         : '${dir.path}/${widget.song.songId}.vocal.${_extOf(vocalName)}';
 
+    final extractSpan = PerfProbe.start('extract_tracks');
     try {
       if (!File(accompanimentPath).existsSync()) {
         await _bridge.extractAccompaniment(handle, accompanimentPath);
@@ -139,6 +143,7 @@ class _SingPageState extends State<SingPage> {
     } on KaraokeBridgeException catch (e) {
       _trackError = '音轨提取失败：${e.message}';
     }
+    extractSpan.done('vocal=${vocalPath != null}');
     if (!mounted) return;
     setState(() {
       _accompanimentPath = accompanimentPath;
@@ -155,9 +160,11 @@ class _SingPageState extends State<SingPage> {
     if (_loaded) return _nativeAvailable ? _accompanimentPath != null : true;
     final path = _accompanimentPath;
     if (path == null) return false;
+    final loadSpan = PerfProbe.start('player_load');
     try {
       final hasVocal =
           await _audio.load(accompaniment: path, vocal: _vocalPath);
+      loadSpan.done();
       if (!mounted) return false;
       setState(() {
         _loaded = true;
@@ -461,8 +468,10 @@ class _SingPageState extends State<SingPage> {
     final handle = _handle;
     var scores = const <PhraseScore>[];
     if (handle != null) {
+      final scoreSpan = PerfProbe.start('score');
       try {
         scores = await _bridge.score(handle, _samples);
+        scoreSpan.done('samples=${_samples.length} phrases=${scores.length}');
       } on KaraokeBridgeException catch (e) {
         _showMessage('评分失败：${e.message}');
       }
@@ -602,13 +611,12 @@ class _SingPageState extends State<SingPage> {
               Expanded(
                 child: Stack(
                   children: [
-                    ValueListenableBuilder<RenderState>(
-                      valueListenable: _render,
-                      builder: (_, state, __) => LyricsView(
-                        lines: _lines,
-                        state: state,
-                        runId: _runId,
-                      ),
+                    // 直接把 notifier 交给歌词层：扫光推进由 painter 自己监听
+                    // 重绘，不再每 16ms 重建一次这里整棵子树。
+                    LyricsView(
+                      lines: _lines,
+                      render: _render,
+                      runId: _runId,
                     ),
                     if (stage == SingStage.preparing) _preparingOverlay(),
                     if (stage == SingStage.countdown) _countdownOverlay(),

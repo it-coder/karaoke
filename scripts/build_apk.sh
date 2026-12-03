@@ -14,6 +14,8 @@ set -euo pipefail
 #   ./scripts/build_apk.sh              # release（默认）
 #   ./scripts/build_apk.sh debug
 #   ABI=arm64-v8a ./scripts/build_apk.sh
+#   FLUTTER_ARGS="--dart-define=PERF_LOG=true" SUFFIX=-perf \
+#     ./scripts/build_apk.sh            # 带帧耗时探针的性能测试包
 #
 # 前置：
 #   - Flutter SDK           默认 /Users/lih/.sdk/flutter
@@ -60,7 +62,10 @@ flutter pub get >/dev/null
 # （arm64-v8a / armeabi-v7a / x86_64）。一期只有 arm64 有 libkaraoke_core.so，
 # 因此必须用 -Pdisable-abi-filtering=true 保住 build.gradle.kts 里的 abiFilters。
 echo "==> 构建 ${MODE}（ABI=${ABI}）"
-flutter build apk "--$MODE" -Pdisable-abi-filtering=true
+# FLUTTER_ARGS 透传额外的 flutter build 参数（如 --dart-define=PERF_LOG=true），
+# 让性能测试包与正式包共用同一份代码与同一套构建流程。
+# shellcheck disable=SC2086
+flutter build apk "--$MODE" -Pdisable-abi-filtering=true ${FLUTTER_ARGS:-}
 
 APK="$WORKDIR/build/app/outputs/flutter-apk/app-$MODE.apk"
 if [[ ! -f "$APK" ]]; then
@@ -70,7 +75,7 @@ fi
 DEST="$ROOT/dist"
 mkdir -p "$DEST"
 VERSION="$(awk '/^version:/{print $2}' "$ROOT/mobile/pubspec.yaml" | cut -d+ -f1)"
-OUT="$DEST/karaoke-${VERSION}-${ABI}-${MODE}.apk"
+OUT="$DEST/karaoke-${VERSION}-${ABI}-${MODE}${SUFFIX:-}.apk"
 cp "$APK" "$OUT"
 
 echo "==> 产物：$OUT"

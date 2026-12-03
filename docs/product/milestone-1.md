@@ -115,7 +115,7 @@ song.kpkg
 | M1-S4-14 | 耳返 | ❌ | ADR-005，一期需求但非 M1 闭环（见第 6 节） |
 | M1-S4-15 | 前奏倒数 / 预备提示 | ❌ | 词轴从 1s 起，用户点播放后无任何提示 |
 | M1-S4-16 | 双语翻译渲染 | ❌ | `timeline` 有 `translation` 字段，`lyrics_view.dart` 不绘制 |
-| M1-S4-17 | 渲染性能（播放期间） | ✅ | 16ms ticker 只写两个 `ValueNotifier`（位置 / 渲染态），重建面收窄到 `LyricsView` 与 `ScorePanel`，整页 `setState` 只在状态切换时发生。模拟器 release 包实测播放中进程 CPU **7~20%**（原 48%） |
+| M1-S4-17 | 渲染性能（播放期间） | ✅ | 16ms ticker 只写两个 `ValueNotifier`（位置 / 渲染态），重建面收窄到 `LyricsView` 与 `ScorePanel`，整页 `setState` 只在状态切换时发生。模拟器 release 包实测播放中进程 CPU **7~20%**（原 48%）。**2026-12-02 二轮**：`shouldRepaint` 因 `RenderState` 缺 `==` 恒真、整屏 `ShaderMask`、字符串缓存键三处修掉后，build p50 0.56→**0.22ms**、raster p95 7.26→**4.61ms**、span p95 11.88→**6.64ms**、jank 0.61%→**0.48%**；扫光推进不再重建 widget 树 |
 | M1-S4-18 | 装饰行不参与评分 | ✅ | `score.rs:is_singable()`：整行没有任何字母（含 CJK）才跳过计分，「3... 2... 1...」「。。。」不再拉低平均分；判据保守，「啊——」「Oh yeah」这类拟声与英文短句照常计分（3 项单测） |
 | M1-S4-19 | 原唱 / 伴唱切换 | ✅ | 双 ExoPlayer 实例同时 `prepare`，切换时「取当前 `currentPosition` → 暂停 → 对方 `seekTo` → 播放」，不用 `setVolume(0)`（两解码器同时跑会累加时钟偏差）。模拟器实测：切到原唱后歌词继续推进（扫光从"靠"到"到"），无回跳；双向切换均正常。开关在演唱页右上角，包里无原唱轨时自动隐藏 |
 | M1-S4-20 | 演唱入口合并为单一流程 | ✅ | `SingSession` 状态机 `idle → preparing → countdown → singing ⇄ paused → finished`（合法迁移表 + 10 项单测），页面只有一个主按钮（开始/暂停/继续/重唱随状态变）；权限被拒时询问「仅跟唱，不评分」并记住选择，伪采样降级已删。模拟器实测倒数 → 演唱 → 自动结束出分 → 重唱全链路 |

@@ -36,7 +36,19 @@ class _ImportPageState extends State<ImportPage> {
   bool _loading = true;
   bool _needsSetup = false;
   WebDavException? _error;
+
+  /// 可导入的条目（只含 `.kpkg`），列表直接渲染它。
   List<WebDavEntry> _entries = const [];
+
+  /// 远端返回的**全量**条目，不过滤。
+  ///
+  /// 只留 kpkg 会让"列表是空的"变成黑盒：目录空、放错目录、文件后缀被改过
+  /// 这三种情况看起来一模一样。空态要靠它把实际情况说出来。
+  List<WebDavEntry> _remoteEntries = const [];
+
+  /// 当前配置的地址，空态里拼"建议改成的路径"用。
+  String _baseUrl = '';
+
   Set<String> _localNames = <String>{};
   final Set<String> _importedNow = <String>{};
 
@@ -104,7 +116,9 @@ class _ImportPageState extends State<ImportPage> {
       if (!mounted) return;
       setState(() {
         _localNames = localNames;
+        _remoteEntries = entries;
         _entries = entries.where((entry) => entry.isKpkg).toList();
+        _baseUrl = settings.baseUrl;
         _loading = false;
       });
     } on WebDavException catch (e) {
@@ -334,16 +348,7 @@ class _ImportPageState extends State<ImportPage> {
       );
     }
 
-    if (_entries.isEmpty) {
-      return _MessageState(
-        icon: Icons.music_off_outlined,
-        title: '远端目录里没有 .kpkg',
-        message: '这个目录下没有可导入的歌曲包。用打包器产出后放进该目录，'
-            '再点刷新。',
-        actionLabel: '刷新',
-        onAction: _bootstrap,
-      );
-    }
+    if (_entries.isEmpty) return _emptyState();
 
     return ListView.separated(
       padding: const EdgeInsets.only(bottom: 88),
@@ -385,6 +390,67 @@ class _ImportPageState extends State<ImportPage> {
     );
   }
 
+  /// 空态。必须能回答"到底是目录空，还是文件不对"——否则用户只能猜。
+  Widget _emptyState() {
+    final remote = _remoteEntries;
+
+    if (remote.isEmpty) {
+      return _MessageState(
+        icon: Icons.folder_off_outlined,
+        title: '远端目录是空的',
+        message: '服务器在该地址下返回了 0 个条目。\n'
+            '坚果云要填到具体目录，形如 '
+            'https://dav.jianguoyun.com/dav/曲库。',
+        actionLabel: '刷新',
+        onAction: _bootstrap,
+        secondaryLabel: '检查设置',
+        onSecondary: _openSettings,
+      );
+    }
+
+    final dirs = remote.where((entry) => entry.isCollection).toList();
+    final files = remote.where((entry) => !entry.isCollection).toList();
+    // 后缀被改过（.kpkg.zip、.kpkg.part、以及"xxx.kpkg (1)"这类）最难自查，
+    // 单独点名。
+    final suspicious = files
+        .map((entry) => entry.name)
+        .where(_looksLikeKpkg)
+        .toList();
+
+    final lines = <String>[
+      '这个目录下有 ${remote.length} 项，但没有可导入的 .kpkg。',
+      if (dirs.isNotEmpty)
+        '其中 ${dirs.length} 个子目录：${dirs.take(3).map((e) => '${e.name}/').join('、')}'
+            '${dirs.length > 3 ? ' 等' : ''}。\n'
+            '本页只列当前目录，不进子目录——把地址填到子目录即可。',
+      if (dirs.length == 1)
+        '例如 ${WebDavSettings.normalizeBaseUrl(_baseUrl)}/${dirs.first.name}',
+      if (suspicious.isNotEmpty)
+        '「${suspicious.first}」看着像 kpkg，但后缀不对；'
+            '导入只认以 .kpkg 结尾的文件名。',
+      if (files.isNotEmpty && suspicious.isEmpty)
+        '文件：${files.take(5).map((e) => e.name).join('、')}'
+            '${files.length > 5 ? ' 等' : ''}',
+    ];
+
+    return _MessageState(
+      icon: Icons.folder_open_outlined,
+      title: '这个目录里没有 .kpkg',
+      message: lines.first,
+      detail: lines.skip(1).join('\n\n'),
+      actionLabel: '刷新',
+      onAction: _bootstrap,
+      secondaryLabel: '检查设置',
+      onSecondary: _openSettings,
+    );
+  }
+
+  /// 名字里带 `kpkg` 但不是以 `.kpkg` 结尾——多半是上传/解压时被加了后缀。
+  static bool _looksLikeKpkg(String name) {
+    final lower = name.toLowerCase();
+    return lower.contains('kpkg') && !lower.endsWith('.kpkg');
+  }
+
   String _formatDate(DateTime date) {
     final local = date.toLocal();
     String two(int value) => value.toString().padLeft(2, '0');
@@ -415,8 +481,9 @@ class _MessageState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 空态的诊断文案可能很长（目录名一多就换行），套滚动避免小屏溢出。
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,

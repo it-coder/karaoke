@@ -3,9 +3,11 @@ import 'package:flutter/material.dart';
 import 'package:karaoke_mobile/features/library/library_page.dart';
 
 import 'package:karaoke_mobile/core/frb_generated.dart';
+import 'package:karaoke_mobile/services/perf_probe.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  PerfProbe.install();
   await KaraokeCore.init();
   runApp(const KaraokeApp());
 }

@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+### 2026-12-02 · Fixed（WebDAV 导入空列表说不清原因）
+- **症状**：接坚果云后导入页显示"远端目录里没有 .kpkg"，用户无法判断是目录空、地址填到了上一级、还是文件名被改了后缀（影响：`mobile/lib/features/library/import_page.dart`）
+- **原因**：页面把远端条目 `where(isKpkg)` 之后才存进 state，非 kpkg 条目全部丢弃，空态只剩一句结论，没有任何可自查的信息；另外 `Depth: 1` 只列当前层，kpkg 在子目录时必然为空却毫无提示
+- **改法**：保留全量 `_remoteEntries`，空态按实际情况分支——`0 项` → "远端目录是空的"；`只有子目录` → 列出子目录名并**直接拼出应该填的地址**（`<base>/<子目录>`）；`后缀不对`（名字含 kpkg 但不以 `.kpkg` 结尾）→ 单独点名；其余列出实际文件名。`_MessageState` 外套 `SingleChildScrollView` 防小屏溢出
+- **验证**：导入页测试 4 → 7 项（三种空态各一条），全量 77 项通过；模拟器接入真实坚果云，空态准确报出"13 项、13 个子目录：TV/ coin/ dist/ 等"
+
+### 2026-12-02 · Performance（演唱页绘制：build −61%、span p95 −44%）
+- **根因是 `shouldRepaint` 每帧恒真**：`_LyricsPainter` 用 `oldDelegate.state != state` 比较，而 `RenderState` 是普通类没有 `==`，引用比较必然不等 —— 60fps 的扫光变成每秒 60 次「重画 14 行 + 全屏 `ShaderMask` 的一次 `saveLayer`」（影响：`mobile/lib/features/sing/lyrics_view.dart`）
+- **改成只订阅不重建**：`LyricsView` 入参从 `state: RenderState` 换成 `render: ValueListenable<RenderState>`，当前层 painter 走 `CustomPainter(repaint: ...)`。扫光推进时 widget 树一帧都不重建，只有换句才 `setState`（build p50 0.56 → **0.22ms**）
+- **拆成两层画布，当前层收缩到一行高**：静态层（除当前句外所有行）只在换句时重绘；当前层 `Positioned(top: slot.top - 20, height: 98)` 后再套 `RepaintBoundary`。**这一步不能省**——第一版让当前层铺满整个歌词区，虽然只画一行字，但每帧仍要重新光栅化整块离屏 surface，实测 raster 从 2.39 反涨到 4.59ms
+- **边缘渐隐从整屏 `ShaderMask` 改为按行算 alpha**（`edgeFadeFor`），省掉每帧一次全屏离屏合成；只有真落在渐隐带的两三行才走局部 `saveLayer`
+- **排版缓存键从字符串改成行索引**：原来 `'$text\0$fontSize\0$color…'` 每帧给每个字拼一次插值串（每秒上万次分配），现在 `_TextCache` 按行索引、`_StyleCache` 按 distance、`_slotsFor` 按 (行数,锚点,高度) 缓存，零字符串；顺带解决了旧缓存上限 800 且切歌不清导致的 TextPainter 累积
+- **实测**（模拟器 1080×2400 / release / 同曲目同 30 秒）：build p50 0.56→0.22、p95 1.03→0.61；raster p50 2.39→2.40（持平，省掉的是另外 13 行）；raster p95 7.26→4.61；span p95 11.88→6.64；jank 0.61%→0.48%
+- **新增性能测量工具**：`mobile/lib/services/perf_probe.dart`（`PERF_LOG=true` 时用 `FrameTiming` 采 UI/raster 耗时，正式包零开销）、`scripts/perf_run.sh`（一键装机+演唱+汇总）、`core/examples/bench_hot.rs`（Rust 微基准）。`build_apk.sh` 支持 `FLUTTER_ARGS` / `SUFFIX` 出探针包。**`dumpsys gfxinfo` 在 Flutter 上恒为 0 帧，不能当指标**
+- **Rust 行定位改二分**：`active_line_index` / `active_word_index` 从线性扫描换成二分（9.3 → 4.5 ns/次），为的是歌词行数增长时不悄悄变慢；新增 `binary_search_matches_linear_scan` 用 3300 个位置与线性结果逐点对齐
+- **顺带**：`KaraokeBridge._toInfoJson` 不再展开 timeline/pitch（无人读，但每次开歌都把 42 行/337 词包成 Map 常驻内存）；曲库扫描从串行改有界并发（4），加载时间不再线性叠加
+- **修一个测试抓到的真 bug**：换歌时清了 `_slots` 却漏清缓存键，下一次 `_slotsFor` 命中「参数没变」直接返回空列表 → 整首歌不显示歌词。抽 `_resetSlots()` 一起清
+- 测试：Flutter 70 → **74 项**、Rust 22 → **23 项**（关联：`sessions/2026-12-02-perf-tuning.md`）
+
 ### 2026-12-02 · Changed（演唱页表头：显示歌名与原唱者，底色不再是纯黑）
 - 表头从「居中一行歌名」改成左对齐两行：**歌名（17 号 w600）** + 一枚金色小标签 `原唱` + **歌手名**（`SongInfo.artist`，缺失时退化为「未知歌手」）。原来只有歌名，伴奏一响就不知道在唱谁的版本（影响：`mobile/lib/features/sing/sing_page.dart`）
 - 表头底色从透明色块换成 `白色 5.5%` 叠加 + `9%` 分隔线，靠明度差和下方歌词区分开；整页背景换成靛蓝→近黑的竖向渐变（`#1E2334 → #151926 → #0E1018`），顶部不再是一块死黑
