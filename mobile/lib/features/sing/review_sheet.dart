@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -10,18 +11,34 @@ import 'package:karaoke_mobile/services/audio_service.dart';
 /// 播的是[录音文件][Recording]，不是伴奏：外放唱歌时麦克风会同时拾到伴奏，
 /// 所以听起来"有伴奏但很现场"；戴耳机录的则是干声。这一点必须写在面板里，
 /// 否则用户会以为是混音做坏了（见 ADR-013）。
+///
+/// P1 起多一个「混音版」：收尾后原生在后台把录音与伴奏混成成品，混好之前
+/// 只有现场版可听。切换只重开试听播放器，不动演唱状态。
 class ReviewSheet extends StatefulWidget {
   final AudioService audio;
   final Recording recording;
 
+  /// 混音进度与结果。为空表示不支持（测试或旧平台），只显示现场版。
+  final ValueListenable<MixState>? mix;
+
   /// 打开后自动播放。点「回放」的人本来就想马上听到。
   final bool autoPlay;
+
+  /// 覆盖标题。作品回放时传歌名——那里没有「混音版 / 现场版」可选，
+  /// 写死成「现场录音」会让人以为作品只有现场版。
+  final String? headerTitle;
+
+  /// 覆盖底部说明。作品的说明是分数与保存时间，不是录音的串音提示。
+  final String? caption;
 
   const ReviewSheet({
     super.key,
     required this.audio,
     required this.recording,
+    this.mix,
     this.autoPlay = true,
+    this.headerTitle,
+    this.caption,
   });
 
   @override
@@ -36,17 +53,37 @@ class _ReviewSheetState extends State<ReviewSheet> {
   bool _dragging = false;
   bool _closing = false;
 
+  /// 当前播的是混音版还是现场版。
+  bool _mixed = false;
+  MixState _mix = MixState.idle;
+
   int get _durationMs => widget.recording.durationMs;
+
+  String get _path =>
+      _mixed && _mix.path != null ? _mix.path! : widget.recording.path;
 
   @override
   void initState() {
     super.initState();
+    final listenable = widget.mix;
+    if (listenable != null) {
+      _mix = listenable.value;
+      // 已经混好就直接给混音版：那是用户想要的成品。
+      _mixed = _mix.ready;
+      listenable.addListener(_onMixChanged);
+    }
     unawaited(_open());
+  }
+
+  void _onMixChanged() {
+    final next = widget.mix?.value;
+    if (next == null || !mounted) return;
+    setState(() => _mix = next);
   }
 
   Future<void> _open() async {
     try {
-      await widget.audio.openReview(widget.recording.path);
+      await widget.audio.openReview(_path);
       if (!mounted) return;
       setState(() => _ready = true);
       if (widget.autoPlay) await widget.audio.reviewPlay();
@@ -58,6 +95,30 @@ class _ReviewSheetState extends State<ReviewSheet> {
     } on PlatformException catch (e) {
       if (!mounted) return;
       setState(() => _error = e.message ?? '无法打开录音');
+    }
+  }
+
+  /// 切换音源。保持当前进度与播放状态，避免"点了切换就从头开始"。
+  Future<void> _switchSource(bool mixed) async {
+    if (mixed == _mixed) return;
+    if (mixed && !_mix.ready) return;
+    final wasPlaying = _snap.playing;
+    final position = _snap.positionMs;
+    setState(() {
+      _mixed = mixed;
+      _ready = false;
+      _error = null;
+    });
+    try {
+      await widget.audio.openReview(_path);
+      if (!mounted) return;
+      setState(() => _ready = true);
+      if (position > 0) await widget.audio.reviewSeek(position);
+      if (wasPlaying) await widget.audio.reviewPlay();
+      await _refresh();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message ?? '无法打开音频');
     }
   }
 
@@ -117,6 +178,7 @@ class _ReviewSheetState extends State<ReviewSheet> {
   @override
   void dispose() {
     _poller?.cancel();
+    widget.mix?.removeListener(_onMixChanged);
     // 面板被下滑关闭时不会走 _close，这里再兜一次；重复调用是幂等的。
     unawaited(widget.audio.closeReview().catchError((_) {}));
     super.dispose();
@@ -154,12 +216,14 @@ class _ReviewSheetState extends State<ReviewSheet> {
             const SizedBox(height: 16),
             Row(
               children: [
-                const Icon(Icons.graphic_eq,
-                    color: Color(0xFFFFD54F), size: 18),
+                Icon(_mixed ? Icons.album : Icons.graphic_eq,
+                    color: const Color(0xFFFFD54F), size: 18),
                 const SizedBox(width: 8),
-                const Text(
-                  '现场录音',
-                  style: TextStyle(
+                Text(
+                  widget.headerTitle ?? (_mixed ? '混音版' : '现场录音'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
                     color: Colors.white,
                     fontSize: 15,
                     fontWeight: FontWeight.w600,
@@ -173,6 +237,7 @@ class _ReviewSheetState extends State<ReviewSheet> {
                 ),
               ],
             ),
+            if (widget.mix != null) _mixRow(),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 18),
@@ -244,9 +309,16 @@ class _ReviewSheetState extends State<ReviewSheet> {
               ),
               const SizedBox(height: 14),
               Text(
-                widget.recording.truncated
-                    ? '回放为现场录音（未与伴奏混音）。本次录音超出包时长，尾部可能被截断。'
-                    : '回放为现场录音（未与伴奏混音）。外放演唱时录音会带上伴奏，戴耳机则是清唱。',
+                widget.caption ??
+                    (_mixed
+                        ? (_mix.uncompressed
+                            ? '混音版：现场人声与伴奏已混合（人声 1.0 / 伴奏 0.7）。'
+                                '本次未能压成 AAC，保留的是 WAV，体积偏大。'
+                            : '混音版：现场人声与伴奏已混合（人声 1.0 / 伴奏 0.7）。'
+                                '外放演唱时人声里本来就带着伴奏串音，属正常现象。')
+                        : widget.recording.truncated
+                            ? '回放为现场录音（未与伴奏混音）。本次录音超出包时长，尾部可能被截断。'
+                            : '回放为现场录音（未与伴奏混音）。外放演唱时录音会带上伴奏，戴耳机则是清唱。'),
                 style: const TextStyle(
                   color: Colors.white38,
                   fontSize: 11,
@@ -255,6 +327,79 @@ class _ReviewSheetState extends State<ReviewSheet> {
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 音源切换 / 混音进度。混音没就绪时只显示进度，不给一个点了没反应的开关。
+  Widget _mixRow() {
+    final mix = _mix;
+    if (mix.ready) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Row(
+          children: [
+            _sourceChip('混音版', true),
+            const SizedBox(width: 8),
+            _sourceChip('现场版', false),
+          ],
+        ),
+      );
+    }
+    if (mix.running) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.6,
+                valueColor: AlwaysStoppedAnimation<Color>(Colors.white38),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '正在生成混音版 ${(mix.progress * 100).round()}%',
+              style: const TextStyle(color: Colors.white38, fontSize: 11),
+            ),
+          ],
+        ),
+      );
+    }
+    if (mix.error != null) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Text(
+          '混音失败：${mix.error}（可听现场版）',
+          style: const TextStyle(color: Colors.white38, fontSize: 11),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _sourceChip(String label, bool mixed) {
+    final selected = _mixed == mixed;
+    return GestureDetector(
+      onTap: () => unawaited(_switchSource(mixed)),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0x33FFD54F) : Colors.white10,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? const Color(0xFFFFD54F) : Colors.transparent,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            color: selected ? const Color(0xFFFFD54F) : Colors.white54,
+          ),
         ),
       ),
     );

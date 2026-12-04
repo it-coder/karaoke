@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 
 import 'package:karaoke_mobile/core/bridge.dart';
 import 'package:karaoke_mobile/core/models.dart';
+import 'package:karaoke_mobile/data/work.dart';
+import 'package:karaoke_mobile/data/work_repository.dart';
 import 'package:karaoke_mobile/features/sing/lyrics_view.dart';
 import 'package:karaoke_mobile/features/sing/result_overlay.dart';
 import 'package:karaoke_mobile/features/sing/review_sheet.dart';
@@ -73,6 +75,22 @@ class _SingPageState extends State<SingPage> {
   /// 本次演唱的现场录音。为空表示没录（仅跟唱、无麦权限、或落盘失败）。
   Recording? _recording;
 
+  /// 离线混音（P1）：收尾后在原生后台跑，结果页与试听面板都看它。
+  final ValueNotifier<MixState> _mix = ValueNotifier<MixState>(MixState.idle);
+
+  /// 每次开混自增，原生事件原样带回，用来丢掉上一遍的迟到结果。
+  int _mixToken = 0;
+  StreamSubscription<MixEvent>? _mixSub;
+
+  /// 作品保存（P2）。
+  final WorkRepository _works = WorkRepository();
+
+  /// 正在复制音频。复制 2MB 在真机上是几十毫秒，但按钮要立刻有反应。
+  bool _saving = false;
+
+  /// 这一遍已保存成的作品。非空表示按钮该显示「已保存」，重唱时清空。
+  Work? _savedWork;
+
   bool _syncing = false;
   bool _finishing = false;
 
@@ -89,6 +107,7 @@ class _SingPageState extends State<SingPage> {
     super.initState();
     _durationMs = widget.song.durationMs;
     _openSong();
+    _mixSub = AudioService.mixEvents.listen(_onMixEvent);
     _ticker = Timer.periodic(const Duration(milliseconds: 16), (_) => _tick());
     // 每 200ms 用真实播放位置校正一次外推。
     _syncTicker = Timer.periodic(
@@ -248,6 +267,9 @@ class _SingPageState extends State<SingPage> {
       _runId++;
       _position.value = 0;
       _render.value = const RenderState(wordProgress: 0);
+      // 重唱是新的一遍，上一遍的作品不该让这一遍的按钮显示「已保存」。
+      _savedWork = null;
+      _saving = false;
     });
     _clock.reset();
 
@@ -355,6 +377,7 @@ class _SingPageState extends State<SingPage> {
 
   /// 删掉上一遍的录音。重唱时调用，避免缓存目录堆积。
   Future<void> _discardRecording() async {
+    await _discardMix();
     _setIfMounted(() => _recording = null);
     final path = _recordingPath ?? _recording?.path;
     _recordingPath = null;
@@ -548,6 +571,8 @@ class _SingPageState extends State<SingPage> {
       _showMessage('录音超出包时长，回放尾部可能被截断');
     }
     if (!_scored) _showMessage('没有采到麦克风数据，本次不计分');
+    // 混音在后台跑，不 await：结果页先出分，混好了再把「混音版」点亮。
+    if (recorded != null) unawaited(_startMix(recorded));
   }
 
   Future<void> _restart() async {
@@ -566,13 +591,81 @@ class _SingPageState extends State<SingPage> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => ReviewSheet(audio: _audio, recording: rec),
+      builder: (_) => ReviewSheet(
+        audio: _audio,
+        recording: rec,
+        // 混音可能在面板打开之后才完成，交给它自己监听，进度与「混音版」
+        // 开关会跟着亮起来。
+        mix: _mix,
+      ),
     );
     // 面板关闭后释放试听实例，避免它在下次打开前一直占着解码器。
     try {
       await _audio.closeReview();
     } catch (_) {
       // 已关闭或平台不支持，忽略。
+    }
+  }
+
+  // ---- 离线混音（P1）------------------------------------------------------
+
+  /// 收尾后立刻起混音。不阻塞结果页——用户看分数、点回放的这几秒正好够跑完。
+  Future<void> _startMix(Recording rec) async {
+    final accompaniment = _accompanimentPath;
+    if (accompaniment == null) return;
+    final token = ++_mixToken;
+    _mix.value = const MixState(running: true, progress: 0);
+    try {
+      await _audio.startMix(
+        recording: rec.path,
+        accompaniment: accompaniment,
+        token: token,
+      );
+    } on MissingPluginException {
+      // 测试 / 桌面环境没有原生实现：静默降级，只保留现场录音。
+      if (token == _mixToken) _mix.value = MixState.idle;
+    } on PlatformException catch (e) {
+      if (token == _mixToken) {
+        _mix.value = MixState(error: e.message ?? '混音启动失败');
+      }
+    }
+  }
+
+  void _onMixEvent(MixEvent event) {
+    // 上一遍的迟到结果（用户已经重唱）不能写进这一遍的状态。
+    if (event.token != _mixToken) return;
+    if (!event.done) {
+      _mix.value = MixState(running: true, progress: event.progress);
+      return;
+    }
+    if (event.ok && event.path != null) {
+      _mix.value = MixState(
+        progress: 1,
+        path: event.path,
+        format: event.format,
+      );
+    } else if (event.cancelled) {
+      _mix.value = MixState.idle;
+    } else {
+      _mix.value = MixState(error: event.error ?? '混音失败');
+    }
+  }
+
+  /// 删掉混音成品。重唱与离开页面都要调，否则缓存目录会堆成品。
+  Future<void> _discardMix() async {
+    final path = _mix.value.path;
+    _mix.value = MixState.idle;
+    try {
+      await _audio.cancelMix();
+    } catch (_) {
+      // 没有在跑或平台不支持，忽略。
+    }
+    if (path == null) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // 文件已删或被占用，忽略。
     }
   }
 
@@ -642,8 +735,12 @@ class _SingPageState extends State<SingPage> {
     _syncTicker?.cancel();
     _countdownTimer?.cancel();
     _scoreTicker?.cancel();
+    _mixSub?.cancel();
     _position.dispose();
     _render.dispose();
+    // 混音线程可能还在跑：取消并把成品删掉，否则缓存里会留一首谁也用不到的歌。
+    unawaited(_discardMix());
+    _mix.dispose();
     // 不释放播放器会一直占着解码器与音频输出。
     unawaited(_audio.closeReview().catchError((_) {}));
     // 采集收尾可能刚产出一个录音文件，但页面已经离开、没有回放机会，直接删。
@@ -953,23 +1050,83 @@ class _SingPageState extends State<SingPage> {
   ///
   /// 早先它只铺在歌词区里，底部「伴唱 / 结束」还露在外面——用户能点到已经失效
   /// 的开关，视觉上也像"还没唱完"。现在作为整页覆盖层，表头、进度条、控制区
-  /// 一起收走，只剩分数与三个出口。
+  /// 一起收走，只剩分数与出口。
   Widget _resultOverlay() {
     final sung = _sungScores();
     return Positioned.fill(
-      child: ResultOverlay(
-        title: widget.song.title,
-        summary: ResultSummary.from(
-          scored: _scored,
-          sungCount: sung.length,
-          average: _averageScore(sung),
-        ),
-        hasRecording: _recording != null,
-        onReview: _openReview,
-        onRestart: _restart,
-        onExit: () => Navigator.of(context).pop(),
+      // 混音进度走 ValueNotifier，不经过 setState：这里必须自己监听，
+      // 否则「混音生成中 45%」会一直停在打开结果页那一刻的数字。
+      child: ValueListenableBuilder<MixState>(
+        valueListenable: _mix,
+        builder: (_, mix, __) {
+          // 混音还在跑时不让保存：此刻只能拿到现场版（WAV），而用户点
+          // 「保存作品」期待的是成品。等十几秒换一个 1/7 体积的成品，划算。
+          final String? blocked = mix.running
+              ? '混音生成中 ${(mix.progress * 100).round()}%，完成后才能保存成品'
+              : null;
+          return ResultOverlay(
+            title: widget.song.title,
+            summary: ResultSummary.from(
+              scored: _scored,
+              sungCount: sung.length,
+              average: _averageScore(sung),
+            ),
+            hasRecording: _recording != null,
+            onReview: _openReview,
+            onRestart: _restart,
+            onExit: () => Navigator.of(context).pop(),
+            onSave: _saveWork,
+            saving: _saving,
+            saved: _savedWork != null,
+            saveBlockedHint: blocked,
+          );
+        },
       ),
     );
+  }
+
+  // ---- 作品保存（P2）------------------------------------------------------
+
+  /// 把这一遍的音频存进「我的作品」。
+  ///
+  /// 优先存混音成品（m4a，3 分钟约 2MB）；混音失败或不支持时退回现场录音
+  /// （WAV，3 分钟约 16MB）——能留下总比留不下好，作品页会标明格式。
+  Future<void> _saveWork() async {
+    if (_saving || _savedWork != null) return;
+    final rec = _recording;
+    if (rec == null) return;
+
+    final mix = _mix.value;
+    final String sourcePath;
+    final String format;
+    if (mix.ready && mix.path != null) {
+      sourcePath = mix.path!;
+      // 老版本的原生实现不带 format 字段，默认按 m4a 处理（P1b 起的唯一产物）。
+      format = mix.format ?? 'm4a';
+    } else {
+      sourcePath = rec.path;
+      format = 'wav';
+    }
+
+    setState(() => _saving = true);
+    try {
+      final sung = _sungScores();
+      final work = await _works.save(
+        sourcePath: sourcePath,
+        songTitle: widget.song.title,
+        artist: widget.song.artist ?? '',
+        score: _scored ? _averageScore(sung) : 0,
+        sungLines: sung.length,
+        durationMs: rec.durationMs,
+        format: format,
+      );
+      _setIfMounted(() => _savedWork = work);
+      _showMessage(format == 'm4a' ? '已保存到我的作品' : '已保存到我的作品（现场版）');
+    } catch (e) {
+      _showMessage('保存失败：${e is FileSystemException ? (e.message) : e}');
+    } finally {
+      _setIfMounted(() => _saving = false);
+    }
   }
 
   /// 已经唱到的句子（结束位置之前收尾的行）。

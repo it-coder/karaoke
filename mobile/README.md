@@ -30,8 +30,10 @@
 
 自动化验证：
 
-- `cargo test`：15 项通过；
-- `flutter test`：49 项通过（LyricsView 3 项 + 进度时钟 9 项 + WebDAV 客户端 20 项 + 导入服务 10 项 + 导入页 4 项 + 其余 3 项）；
+- `cargo test`：23 项通过；
+- `flutter test`：103 项通过（歌词排版 5 + 结果页 8 + 混音与试听 12 + 其余若干）；
+- `./gradlew :app:testDebugUnitTest`：41 项通过（WAV 布局 5 + 混音数学 11 + 混音循环 6 +
+  WAV 读取 5 + 编码换算 7 + 混音编排 7）；
 - `flutter analyze`：无 error / warning（仅 `material.dart` 弃用提示，全项目一致）。
 
 工具链版本：Flutter 3.50.1 / Dart 3.14.0（`/Users/lih/.sdk/flutter`）、
@@ -75,8 +77,87 @@ reviewSnapshot / closeReview`），与伴奏、原唱完全隔离。面板 `revi
 > 回放是**现场录音**，不是混音成品：外放时麦克风会拾到伴奏，戴耳机则是干声。
 > 面板里明确写了这一点，别让用户以为是混音做坏了。
 
-字节布局在 `core/.../WavLayout.kt`，是纯函数，`./gradlew :app:testDebugUnitTest` 5 项覆盖
+字节布局在 `core/.../WavLayout.kt`，是纯函数，`./gradlew :app:testDebugUnitTest` 覆盖
 偏移、头字段与负值夹取——偏移错半秒从听感上几乎发现不了，必须靠单测锁住。
+
+## 离线混音（P1）
+
+收尾后在原生后台把录音与伴奏混成一条成品，结果页的「回放」可切「混音版 / 现场版」。
+
+- **输入**：录音 WAV（44.1k 单声道）+ 伴奏文件（AAC/FLAC 等，包内解出来的那一份）。
+- **解码**：`MediaExtractor` → `MediaCodec`，输出可能是 48k 立体声，先降混（各声道取平均，
+  不是只取左声道）再线性插值重采样到 44.1k。重采样器**有状态**：块边界要延续相位，
+  否则每 1024 帧咔一下。
+- **对齐**：以**录音长度**为基准，一次读一块人声、再读等长伴奏。录音本来就是按歌曲
+  时间轴稀疏写的，两条时间轴天然同步，不需要时间戳插值。
+- **混音**：人声 1.0 / 伴奏 0.7，Float 相加后硬限幅到 16bit（回绕会变成刺耳爆音）。
+- **编码**：混完先落临时 WAV，再整体编成 AAC-LC（44.1k 单声道 96kbps）封装 `.m4a`，
+  成功后删临时 WAV。**写样本前必须跳过 `BUFFER_FLAG_CODEC_CONFIG`**：华为/麒麟的硬件
+  编码器会额外吐一个 2 字节的 AudioSpecificConfig 样本，当成普通帧写进 mdat 会让解码器
+  报 `Input buffer exhausted`，还白占 1024 帧时长。模拟器的软件编码器不吐这个样本，
+  所以这个问题只在真机暴露。
+- **输出**：`cacheDir/recordings/mix_<时间戳>.m4a`，生命周期跟录音一致（重唱、退出页面都删）。
+
+`PcmMixer`（降混 / 重采样 / 相加）、`MixEngine`（分块读写循环）、`WavReader`、`AacFeed`
+（时间戳与缓冲换算）都是纯 `java.io` + 数学，不碰 Android API，所以能跑 JVM 单测：
+分块与整块结果必须一致、短读要补零、超幅要夹边界、取消要删半成品、编码失败要退回 WAV。
+`OfflineMixer` 的伴奏源与编码器做成可注入，编排逻辑也能单测；只剩 `MediaCodec` 要真机。
+
+> **编码失败必须退回 WAV，不能报错**：`MediaCodec` 配错是**静默失败**——文件能生成但
+> 时长不对、或开头少几百毫秒。所以编完回读容器时长，与源差超 200ms 就删产物抛异常，
+> 上层接住后返回 WAV（`format=wav`），面板照常能听，只提示"本次未压缩"。老设备没有
+> AAC 编码器时也是这条路。
+
+真机验证不用驱动 UI：`android/app/src/debug/kotlin/.../EncoderSelfTest.kt` 用
+`app_process` 把 APK 当 classpath 直接跑（仅 debug 变体）：
+
+```bash
+APK=$(adb shell pm path com.karaoke.karaoke_mobile | tr -d '\r' | sed 's/package://')
+adb shell "CLASSPATH=$APK app_process /system/bin com.karaoke.app.EncoderSelfTest /data/local/tmp/selftest.m4a"
+```
+
+模拟器（arm64 / Android 16）实测：3s 正弦 264KB → **40KB**（95.9kbps）；4s 端到端
+（AAC 伴奏解码 + 相加 + 编码）1.5s 完成；220Hz 伴奏 / 660Hz 人声的成品带通能量差
+**3.1dB**，与 `20·log10(0.7)` 一致，说明增益与两轨混音都生效。
+
+真机（荣耀 9X / 麒麟 810 / Android 10）：3s → 2995ms（误差 5ms）、4s 端到端 2.2s 完成、
+能量差 3.2dB。**自检里带 `minSample` 断言**（小于 100B 直接失败），因为"某个设备特有的
+小样本"JVM 单测和模拟器都看不到。设备上跑完记得把产物拉回主机过一遍
+`ffmpeg -v warning -i x.m4a -f null -`：能播不等于没有静默错误。
+
+> 已知偏差：AAC 编码器 priming 让成品开头多 **46ms 静音**（ffmpeg 独立测得 46.5ms），
+> 末尾再约 19ms 末块对齐。只听录音不可闻；将来做视频作品要按 edit list 抵消。
+
+## 我的作品
+
+演唱结束后点「保存作品」，把音频与成绩一起留下来。与录音的区别是**生命周期**：
+录音在 `cacheDir`，重唱或退出就删；作品在 `documents/works/`，只有用户自己删才消失。
+
+```
+documents/works/
+├── index.json              # 索引（数组，每条一首作品）
+├── 1796294835849.m4a       # 混音成品（首选）
+└── 1796294900123.wav       # 混音失败时的降级产物
+```
+
+- **索引只存文件名**，不存绝对路径：应用私有目录的绝对路径会在重装/升级后变化，
+  存绝对路径会让所有作品同时失效。取用时由 `WorkRepository.resolvedAudioPath()` 拼。
+- **原子写**：`index.json.tmp` → rename。直接覆写时进程被杀会丢掉整张列表。
+  写操作还串行化（`_serialized`），连点两下保存不会互相覆盖。
+- **保存是复制**：源文件在 cache 里归演唱页管，挪走会让它的清理逻辑与试听指向空路径。
+- **混音生成中禁止保存**：此时只有现场版 WAV（5.3MB/分钟），而用户期待的是成品。
+  混音**失败**时才允许存现场版，作品页标明格式。
+- **删除先改索引再删文件**：反过来一旦写索引失败会留下"索引有、文件没有"的死条目。
+- **坏数据降级**：索引损坏 → 复制 `.bad` 留档当空列表；单条缺字段 → 跳过；
+  音频不存在 → 不列出；`grade` 缺失 → 按分数补算。打不开列表比丢一条更糟。
+
+评级 `gradeFor()` 给 S/A/B/C/D（≥90/80/70/60），阈值必须与 `ResultSummary.commentFor`
+的分档一致，否则会出现「90 分评 S 但文案说唱得不错」。
+
+> **测试注意**：`testWidgets` 跑在 FakeAsync 里，`dart:io` 的完成回调**不会**被推进，
+> 读真实磁盘的页面会永远停在 loading（`pumpAndSettle` 直接超时）。所以 `WorksPage`
+> 留了 `loader` 注入口，磁盘语义（原子写、坏索引、删除顺序）交给
+> `work_repository_test` 用真实文件覆盖。
 
 ## 歌词排版
 

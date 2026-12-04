@@ -5,6 +5,7 @@ import 'package:karaoke_mobile/data/song_repository.dart';
 import 'package:karaoke_mobile/features/library/import_page.dart';
 import 'package:karaoke_mobile/features/settings/webdav_settings_page.dart';
 import 'package:karaoke_mobile/features/sing/sing_page.dart';
+import 'package:karaoke_mobile/features/works/works_page.dart';
 
 class LibraryPage extends StatefulWidget {
   const LibraryPage({super.key});
@@ -43,12 +44,23 @@ class _LibraryPageState extends State<LibraryPage> {
     );
   }
 
+  Future<void> _openWorks() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const WorksPage()),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('曲库'),
         actions: [
+          IconButton(
+            tooltip: '我的作品',
+            icon: const Icon(Icons.library_music_outlined),
+            onPressed: _openWorks,
+          ),
           IconButton(
             tooltip: '从 WebDAV 导入',
             icon: const Icon(Icons.cloud_download_outlined),

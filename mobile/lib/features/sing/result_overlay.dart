@@ -80,6 +80,21 @@ class ResultOverlay extends StatelessWidget {
   final VoidCallback onRestart;
   final VoidCallback onExit;
 
+  /// 保存作品（P2）。为空表示这次没有可保存的音频，按钮不出现。
+  final VoidCallback? onSave;
+
+  /// 正在复制文件。
+  final bool saving;
+
+  /// 已经保存过。再点一次只会产生重复作品，所以直接禁用。
+  final bool saved;
+
+  /// 非空表示暂时不能保存，按钮禁用并显示这句话。
+  ///
+  /// 目前只有一种情况：混音还在生成。此时保存只能拿到现场版（WAV，5.3MB/分钟），
+  /// 而用户点「保存作品」期待的是成品，所以宁可让他等十几秒。
+  final String? saveBlockedHint;
+
   const ResultOverlay({
     super.key,
     required this.title,
@@ -88,6 +103,10 @@ class ResultOverlay extends StatelessWidget {
     required this.onReview,
     required this.onRestart,
     required this.onExit,
+    this.onSave,
+    this.saving = false,
+    this.saved = false,
+    this.saveBlockedHint,
   });
 
   @override
@@ -175,6 +194,7 @@ class ResultOverlay extends StatelessWidget {
                           icon: const Icon(Icons.headphones, size: 18),
                           label: const Text('回放录音'),
                         ),
+                      if (hasRecording && onSave != null) _saveButton(),
                       OutlinedButton.icon(
                         onPressed: onRestart,
                         icon: const Icon(Icons.replay, size: 18),
@@ -188,12 +208,62 @@ class ResultOverlay extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (saveBlockedHint != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      saveBlockedHint!,
+                      textAlign: TextAlign.center,
+                      style:
+                          const TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  /// 保存作品按钮的三种状态：可保存 / 保存中 / 已保存。
+  ///
+  /// 已保存后禁用而不是变成"再存一份"：一次演唱对应一份作品，重复点只会让
+  /// 「我的作品」里堆出几条一模一样的东西。
+  Widget _saveButton() {
+    final blocked = saveBlockedHint != null;
+    final enabled = !blocked && !saving && !saved;
+    final String label;
+    if (saved) {
+      label = '已保存';
+    } else if (saving) {
+      label = '保存中…';
+    } else {
+      label = '保存作品';
+    }
+    return OutlinedButton.icon(
+      onPressed: enabled ? onSave : null,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: const Color(0xFFFFD54F),
+        disabledForegroundColor: saved ? const Color(0xFFFFD54F) : Colors.white38,
+        side: BorderSide(
+          color: saved
+              ? const Color(0x66FFD54F)
+              : (blocked ? Colors.white24 : const Color(0x66FFD54F)),
+        ),
+      ),
+      icon: saving
+          ? const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.6,
+                valueColor: AlwaysStoppedAnimation<Color>(Colors.white38),
+              ),
+            )
+          : Icon(saved ? Icons.check_circle : Icons.bookmark_add_outlined,
+              size: 18),
+      label: Text(label),
     );
   }
 }

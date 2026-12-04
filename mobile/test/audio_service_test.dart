@@ -75,4 +75,72 @@ void main() {
     expect(playing.positionMs, 4321);
     expect(playing.playing, isTrue);
   });
+
+  // ---- 离线混音（P1）------------------------------------------------------
+
+  test('startMix 带上录音、伴奏与 token', () async {
+    await AudioService().startMix(
+      recording: '/tmp/rec.wav',
+      accompaniment: '/tmp/acc.m4a',
+      token: 7,
+    );
+    expect(calls.single.method, 'startMix');
+    expect(calls.single.arguments['recording'], '/tmp/rec.wav');
+    expect(calls.single.arguments['accompaniment'], '/tmp/acc.m4a');
+    expect(calls.single.arguments['token'], 7);
+  });
+
+  test('cancelMix 是独立方法，重唱时用它停掉后台线程', () async {
+    await AudioService().cancelMix();
+    expect(calls.single.method, 'cancelMix');
+  });
+
+  test('原生推来的 mixProgress / mixDone 解成事件，token 原样带回', () async {
+    final events = <MixEvent>[];
+    final sub = AudioService.mixEvents.listen(events.add);
+    // 让订阅先建立（broadcast 流不会给已经过去的事件补发）。
+    await Future<void>.delayed(Duration.zero);
+
+    Future<void> emit(String method, Map<String, Object?> args) async {
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
+        (_) {},
+      );
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await emit('mixProgress', {'token': 3, 'progress': 0.25});
+    await emit('mixDone', {
+      'token': 3,
+      'ok': true,
+      'path': '/tmp/mix.m4a',
+      'durationMs': 61000,
+      'bytes': 738124,
+      'format': 'm4a',
+    });
+    await emit('mixDone', {
+      'token': 4,
+      'ok': false,
+      'error': '伴奏解码失败',
+    });
+
+    expect(events.length, 3);
+    expect(events[0].done, isFalse);
+    expect(events[0].token, 3);
+    expect(events[0].progress, 0.25);
+    expect(events[1].done, isTrue);
+    expect(events[1].ok, isTrue);
+    expect(events[1].path, '/tmp/mix.m4a');
+    expect(events[1].durationMs, 61000);
+    // 编码失败时原生回 format=wav，Dart 要能分辨出来提示"没压缩"。
+    expect(events[1].format, 'm4a');
+    expect(events[2].token, 4);
+    expect(events[2].ok, isFalse);
+    expect(events[2].error, '伴奏解码失败');
+    expect(events[2].format, isNull);
+
+    await sub.cancel();
+  });
 }

@@ -154,4 +154,83 @@ void main() {
     expect(restarts, 1);
     expect(exits, 1);
   });
+
+  group('保存作品', () {
+    Widget host({
+      bool hasRecording = true,
+      VoidCallback? onSave,
+      bool saving = false,
+      bool saved = false,
+      String? blocked,
+    }) {
+      return MaterialApp(
+        home: ResultOverlay(
+          title: '小河淌水',
+          summary: ResultSummary.from(scored: true, sungCount: 8, average: 82),
+          hasRecording: hasRecording,
+          onReview: () {},
+          onRestart: () {},
+          onExit: () {},
+          onSave: onSave,
+          saving: saving,
+          saved: saved,
+          saveBlockedHint: blocked,
+        ),
+      );
+    }
+
+    testWidgets('有录音时出现，点击触发保存', (tester) async {
+      var saves = 0;
+      await tester.pumpWidget(host(onSave: () => saves++));
+
+      expect(find.text('保存作品'), findsOneWidget);
+      await tester.tap(find.text('保存作品'));
+      await tester.pump();
+      expect(saves, 1);
+    });
+
+    testWidgets('没有录音时不出现', (tester) async {
+      await tester.pumpWidget(host(hasRecording: false, onSave: () {}));
+      expect(find.text('保存作品'), findsNothing);
+    });
+
+    testWidgets('混音生成中禁用并说明原因', (tester) async {
+      var saves = 0;
+      await tester.pumpWidget(host(
+        onSave: () => saves++,
+        blocked: '混音生成中 45%，完成后才能保存成品',
+      ));
+
+      expect(find.textContaining('混音生成中 45%'), findsOneWidget);
+      final button = tester.widget<OutlinedButton>(
+        find.widgetWithText(OutlinedButton, '保存作品'),
+      );
+      expect(button.onPressed, isNull, reason: '禁用态不能给一个点了没反应的按钮');
+
+      await tester.tap(find.text('保存作品'));
+      await tester.pump();
+      expect(saves, 0);
+    });
+
+    testWidgets('保存中显示进度文案且不可重复点', (tester) async {
+      var saves = 0;
+      await tester.pumpWidget(host(onSave: () => saves++, saving: true));
+
+      expect(find.text('保存中…'), findsOneWidget);
+      await tester.tap(find.text('保存中…'));
+      await tester.pump();
+      expect(saves, 0);
+    });
+
+    testWidgets('已保存后按钮变文案并禁用', (tester) async {
+      var saves = 0;
+      await tester.pumpWidget(host(onSave: () => saves++, saved: true));
+
+      expect(find.text('已保存'), findsOneWidget);
+      expect(find.text('保存作品'), findsNothing);
+      await tester.tap(find.text('已保存'));
+      await tester.pump();
+      expect(saves, 0, reason: '一次演唱只对应一份作品，重复点会堆出重复记录');
+    });
+  });
 }

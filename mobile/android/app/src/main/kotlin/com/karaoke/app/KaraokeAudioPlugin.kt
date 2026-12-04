@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -85,6 +86,15 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
     private var pendingRecordResult: MethodChannel.Result? = null
     private var pendingCaptureStartMs = 0
 
+    /** 反向调用（混音进度 / 完成）要用同一个通道。 */
+    private var channel: MethodChannel? = null
+
+    /** 离线混音线程（P1）。同一时刻只允许跑一个。 */
+    private var mixThread: Thread? = null
+
+    @Volatile
+    private var mixCancelled = false
+
     companion object {
         private const val CHANNEL = "com.karaoke.app/audio"
         private const val REQ_RECORD_AUDIO = 1001
@@ -94,6 +104,7 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
             val plugin = KaraokeAudioPlugin(activity)
             val channel = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
             channel.setMethodCallHandler(plugin)
+            plugin.channel = channel
             return plugin
         }
     }
@@ -243,6 +254,17 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
             }
             "closeReview" -> {
                 releaseReview()
+                result.success(null)
+            }
+            // ---- 离线混音（P1）-----------------------------------------------
+            "startMix" -> {
+                val recording = call.argument<String>("recording")
+                val accompaniment = call.argument<String>("accompaniment")
+                val token = (call.argument<Number>("token") ?: 0).toInt()
+                startMix(recording, accompaniment, token, result)
+            }
+            "cancelMix" -> {
+                mixCancelled = true
                 result.success(null)
             }
             "readPitchSamples" -> {
@@ -600,8 +622,99 @@ class KaraokeAudioPlugin(private val activity: Activity) : MethodChannel.MethodC
         reviewPlayer = null
     }
 
+    // ---- 离线混音 -----------------------------------------------------------
+
+    /**
+     * 收尾后在后台把录音与伴奏混成一条成品。
+     *
+     * 立刻返回，不阻塞结果页：用户看分数、点回放的这几秒正好够跑完一首。
+     * 进度与结果都通过通道反向推给 Dart（`mixProgress` / `mixDone`），
+     * 因为混音可能比面板打开得晚——轮询的话要么漏掉完成、要么一直空转。
+     */
+    private fun startMix(
+        recordingPath: String?,
+        accompanimentPath: String?,
+        token: Int,
+        result: MethodChannel.Result,
+    ) {
+        if (recordingPath.isNullOrEmpty() || accompanimentPath.isNullOrEmpty()) {
+            result.error("NO_PATH", "missing recording or accompaniment path", null)
+            return
+        }
+        if (mixThread?.isAlive == true) {
+            result.error("MIX_BUSY", "mixing already running", null)
+            return
+        }
+        mixCancelled = false
+        val dir = File(activity.cacheDir, "recordings")
+        mixThread = Thread {
+            try {
+                var lastReported = -1
+                val out = OfflineMixer(dir).mix(
+                    recordingPath = recordingPath,
+                    accompanimentPath = accompanimentPath,
+                    onProgress = { progress ->
+                        // 5% 一档：一块 186ms，逐块上报会让通道每秒走五六次。
+                        val bucket = (progress * 20).toInt()
+                        if (bucket != lastReported) {
+                            lastReported = bucket
+                            emit(
+                                "mixProgress",
+                                mapOf("token" to token, "progress" to progress),
+                            )
+                        }
+                    },
+                    isCancelled = { mixCancelled },
+                )
+                emit("mixDone", mapOf("token" to token, "ok" to true) + out)
+                // 编码不可用时是静默降级（成品仍是 WAV，只是大）：留一条日志，
+                // 否则真机上"文件为什么这么大"没法查。
+                if (out["format"] == "wav") {
+                    Log.w("KaraokeMix", "AAC 编码失败，退回 WAV：${out["warning"]}")
+                }
+            } catch (e: InterruptedException) {
+                emit(
+                    "mixDone",
+                    mapOf(
+                        "token" to token,
+                        "ok" to false,
+                        "cancelled" to true,
+                        "error" to "已取消",
+                    ),
+                )
+            } catch (e: Exception) {
+                emit(
+                    "mixDone",
+                    mapOf(
+                        "token" to token,
+                        "ok" to false,
+                        "error" to (e.message ?: "混音失败"),
+                    ),
+                )
+            }
+        }.apply {
+            isDaemon = true
+            name = "karaoke-mix"
+            start()
+        }
+        result.success(null)
+    }
+
+    /** 反向调用必须在主线程：MethodChannel 的 invokeMethod 不是线程安全的。 */
+    private fun emit(method: String, payload: Map<String, Any?>) {
+        val ch = channel ?: return
+        activity.runOnUiThread {
+            try {
+                ch.invokeMethod(method, payload)
+            } catch (_: Exception) {
+                // 引擎已销毁（用户直接退出应用），丢弃即可。
+            }
+        }
+    }
+
     /** Activity 销毁时释放，避免 ExoPlayer 持有解码器泄漏。 */
     fun dispose() {
+        mixCancelled = true
         stopCaptureInternal()
         releasePlayers()
         releaseReview()

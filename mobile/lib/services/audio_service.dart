@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 /// 一次演唱的现场录音（P0）。
@@ -37,6 +39,77 @@ class ReviewSnapshot {
   });
 
   bool get atEndWithoutPlaying => ended && !playing;
+}
+
+/// 离线混音（P1）的一次进度 / 结果事件。
+///
+/// 混音在原生后台线程跑，可能比试听面板打开得晚，也可能在用户重唱之后才完成，
+/// 所以每条事件都带回 [token]：演唱页每次开混自增一个号，收到不匹配的事件直接
+/// 丢掉，避免上一遍的成品被当成这一遍的。
+class MixEvent {
+  final int token;
+  final bool done;
+  final bool ok;
+
+  /// 0..1；[done] 时恒为 1。
+  final double progress;
+
+  /// 混音成品路径。失败时为 null。
+  final String? path;
+  final int durationMs;
+
+  /// 成品容器：`m4a`（AAC）或 `wav`（编码不可用时的降级）。
+  final String? format;
+  final String? error;
+  final bool cancelled;
+
+  const MixEvent.progress(this.token, this.progress)
+      : done = false,
+        ok = false,
+        path = null,
+        durationMs = 0,
+        format = null,
+        error = null,
+        cancelled = false;
+
+  const MixEvent.done({
+    required this.token,
+    required this.ok,
+    this.path,
+    this.durationMs = 0,
+    this.format,
+    this.error,
+    this.cancelled = false,
+  })  : done = true,
+        progress = 1;
+}
+
+/// 混音状态，直接喂给结果页与试听面板。
+class MixState {
+  final bool running;
+  final double progress;
+
+  /// 成品路径。非空即可切到「混音版」。
+  final String? path;
+
+  /// 成品容器：`m4a` / `wav`。用于在面板里说明"为什么这条这么大"。
+  final String? format;
+  final String? error;
+
+  const MixState({
+    this.running = false,
+    this.progress = 0,
+    this.path,
+    this.format,
+    this.error,
+  });
+
+  bool get ready => path != null;
+
+  /// 编码失败退回 WAV：成品能听，但体积是 AAC 的七八倍。
+  bool get uncompressed => ready && format == 'wav';
+
+  static const idle = MixState();
 }
 
 /// 平台音频接口。Android/iOS 原生实现负责伴奏播放与麦克风采集。
@@ -162,6 +235,64 @@ class AudioService {
   }
 
   Future<void> closeReview() => _channel.invokeMethod('closeReview');
+
+  // ---- 离线混音（P1）------------------------------------------------------
+
+  static final StreamController<MixEvent> _mixController =
+      StreamController<MixEvent>.broadcast();
+  static bool _mixHandlerInstalled = false;
+
+  /// 混音进度与结果。原生侧用 `mixProgress` / `mixDone` 反向调用同一个通道。
+  ///
+  /// 用事件而不是轮询：混音可能比面板打开得晚，轮询要么漏掉完成、要么空转。
+  static Stream<MixEvent> get mixEvents {
+    _installMixHandler();
+    return _mixController.stream;
+  }
+
+  static void _installMixHandler() {
+    if (_mixHandlerInstalled) return;
+    _mixHandlerInstalled = true;
+    _channel.setMethodCallHandler((call) async {
+      final args = call.arguments as Map<Object?, Object?>?;
+      final token = (args?['token'] as num?)?.toInt() ?? 0;
+      switch (call.method) {
+        case 'mixProgress':
+          _mixController.add(MixEvent.progress(
+            token,
+            ((args?['progress'] as num?) ?? 0).toDouble(),
+          ));
+        case 'mixDone':
+          _mixController.add(MixEvent.done(
+            token: token,
+            ok: args?['ok'] == true,
+            path: args?['path'] as String?,
+            durationMs: (args?['durationMs'] as num?)?.toInt() ?? 0,
+            format: args?['format'] as String?,
+            error: args?['error'] as String?,
+            cancelled: args?['cancelled'] == true,
+          ));
+      }
+      return null;
+    });
+  }
+
+  /// 启动后台混音：录音 + 伴奏 → 成品。立刻返回，结果走 [mixEvents]。
+  ///
+  /// [token] 由调用方自增，原样回传，用来丢弃上一遍的迟到事件。
+  Future<void> startMix({
+    required String recording,
+    required String accompaniment,
+    required int token,
+  }) =>
+      _channel.invokeMethod('startMix', {
+        'recording': recording,
+        'accompaniment': accompaniment,
+        'token': token,
+      });
+
+  /// 取消正在跑的混音（重唱、退出页面）。没有在跑时是空操作。
+  Future<void> cancelMix() => _channel.invokeMethod('cancelMix');
 
   /// 返回原生层提取的音高采样，格式由平台插件按 ADR-006 约定输出。
   ///

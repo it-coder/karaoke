@@ -13,6 +13,7 @@ class _FakeAudio extends AudioService {
   int pauseCount = 0;
   int closeCount = 0;
   int? lastSeek;
+  String? lastOpenPath;
   bool playing = false;
   int position = 0;
   bool failOpen = false;
@@ -20,6 +21,7 @@ class _FakeAudio extends AudioService {
   @override
   Future<void> openReview(String path) async {
     openCount++;
+    lastOpenPath = path;
     if (failOpen) {
       throw PlatformException(code: 'REVIEW_FAILED', message: '打不开录音');
     }
@@ -156,5 +158,126 @@ void main() {
     expect(find.textContaining('尾部可能被截断'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
+  });
+
+  // ---- 混音版（P1）--------------------------------------------------------
+
+  testWidgets('混音就绪时默认播混音版，可切回现场版', (tester) async {
+    final audio = _FakeAudio();
+    final mix = ValueNotifier<MixState>(
+      const MixState(progress: 1, path: '/tmp/mix.wav'),
+    );
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      mix: mix,
+    )));
+    await tester.pump();
+
+    // 有成品就直接放成品——用户点回放就是想听成品。
+    expect(audio.lastOpenPath, '/tmp/mix.wav');
+    expect(find.text('混音版'), findsWidgets);
+    expect(find.textContaining('已混合'), findsOneWidget);
+
+    await tester.tap(find.text('现场版'));
+    await tester.pump();
+    expect(audio.lastOpenPath, '/tmp/rec.wav');
+    expect(find.text('现场录音'), findsOneWidget);
+    // 切换要保留进度，不能跳回 0。
+    expect(audio.openCount, 2);
+
+    await tester.pumpWidget(const SizedBox());
+    mix.dispose();
+  });
+
+  testWidgets('混音进行中显示进度，且不给出点了没反应的切换', (tester) async {
+    final audio = _FakeAudio();
+    final mix = ValueNotifier<MixState>(
+      const MixState(running: true, progress: 0.42),
+    );
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      mix: mix,
+    )));
+    await tester.pump();
+
+    expect(audio.lastOpenPath, '/tmp/rec.wav');
+    expect(find.textContaining('正在生成混音版'), findsOneWidget);
+    expect(find.textContaining('42%'), findsOneWidget);
+    expect(find.text('混音版'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    mix.dispose();
+  });
+
+  testWidgets('混音在面板打开后完成：出现切换，但不打断正在播的现场版', (tester) async {
+    final audio = _FakeAudio();
+    final mix = ValueNotifier<MixState>(
+      const MixState(running: true, progress: 0.5),
+    );
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      mix: mix,
+    )));
+    await tester.pump();
+    expect(audio.openCount, 1);
+
+    mix.value = const MixState(progress: 1, path: '/tmp/mix.wav');
+    await tester.pump();
+
+    // 只把开关点亮，不偷偷换掉正在播的音源。
+    expect(find.text('混音版'), findsOneWidget);
+    expect(audio.openCount, 1);
+    expect(audio.lastOpenPath, '/tmp/rec.wav');
+
+    await tester.tap(find.text('混音版'));
+    await tester.pump();
+    expect(audio.lastOpenPath, '/tmp/mix.wav');
+
+    await tester.pumpWidget(const SizedBox());
+    mix.dispose();
+  });
+
+  testWidgets('编码失败退回 WAV 时说明未压缩，但仍可听', (tester) async {
+    final audio = _FakeAudio();
+    final mix = ValueNotifier<MixState>(
+      const MixState(progress: 1, path: '/tmp/mix.wav', format: 'wav'),
+    );
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      mix: mix,
+    )));
+    await tester.pump();
+
+    // 成品可用，只是没压缩——不能提示"失败"，用户会以为听不了。
+    expect(audio.lastOpenPath, '/tmp/mix.wav');
+    expect(find.textContaining('未能压成 AAC'), findsOneWidget);
+    expect(find.textContaining('混音失败'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    mix.dispose();
+  });
+
+  testWidgets('混音失败时提示，现场版照常可听', (tester) async {
+    final audio = _FakeAudio();
+    final mix = ValueNotifier<MixState>(
+      const MixState(error: '伴奏解码失败'),
+    );
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      mix: mix,
+    )));
+    await tester.pump();
+
+    expect(find.textContaining('混音失败'), findsOneWidget);
+    expect(find.textContaining('伴奏解码失败'), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    mix.dispose();
   });
 }

@@ -4,6 +4,49 @@
 
 ## [Unreleased]
 
+### 2026-12-04 · Added（作品化 P2：唱完能存下来，有评级，有历史）
+- **结果页新增「保存作品」**：把这一遍的音频与成绩存进「我的作品」。优先存混音成品（m4a，3 分钟约 2MB），混音失败则降级存现场版 WAV（作品页标明格式）。存完按钮变「已保存」并禁用，一次演唱只对应一份作品（影响：新增 `data/work.dart`、`data/work_repository.dart`、`features/works/works_page.dart`，改动 `result_overlay.dart`、`sing_page.dart`、`library_page.dart`、`review_sheet.dart`）
+- **混音生成中禁止保存**：此时只能拿到现场版 WAV，而用户期待的是成品；按钮禁用并显示「混音生成中 45%，完成后才能保存成品」，进度走 `ValueListenableBuilder` 实时更新
+- **存储位置是 `documents/works/`，不是 cache**：系统会清 cache，用户主动保存的东西不能被清掉。代价是会一直占空间，所以作品页顶部显示「N 首 · X MB」，删不删由用户决定，不做自动清理
+- **元数据走 `index.json`，不扫目录**：音频文件本身不带元数据，往 m4a 塞歌名要改封装器；分数、评级、唱了几句只存在于内存里。索引只存**文件名**不存绝对路径——应用私有目录的绝对路径会在重装/升级后变化
+- **索引原子写 + 写操作串行化**：`index.json.tmp` → rename，进程被杀不会丢掉整张列表；「读-改-写」串成一条链，连点两下「保存」不会互相覆盖
+- **保存是复制不是移动**：源文件在 cache 里归演唱页管（重唱、退出都删），挪走会让清理逻辑与试听指向不存在的路径
+- **评级 S/A/B/C/D**：≥90/80/70/60，阈值与 `ResultSummary.commentFor` 的分档对齐，避免「90 分评 S 但文案说唱得不错」。未计分显示破折号——它不是 D 级，是"没测"
+- **删除先改索引再删文件**：反过来一旦写索引失败会留下"索引有、文件没有"的死条目；这个顺序最多留一个孤儿文件
+- **坏数据一律降级**：索引损坏 → 复制 `.bad` 留档当空列表；单条缺字段 → 跳过该条；音频文件不存在 → 不列出；`grade` 缺失 → 按分数补算
+- **我的作品页**：列表（等级徽章 / 歌名 / 歌手 · 时长 · 格式 · 时间 / 分数）、点击回放（复用试听面板，标题换成歌名）、左滑删除带确认框、空态说明怎么产生作品
+- 测试：Flutter 103 → **129 项**（`work_repository_test` 11：复制保留源文件、并发保存、删除顺序、坏索引留档、坏条目跳过、幽灵文件不列出；`works_page_test` 10：三个格式化纯函数、空态、列表、未计分破折号、点开回放、滑动删除确认；`result_overlay_test` +5：保存按钮五态）
+- **踩到的测试坑**：`testWidgets` 跑在 FakeAsync 里，`dart:io` 的完成回调不会被推进，读真实磁盘的页面会永远停在 loading（`pumpAndSettle` 直接超时）。所以 `WorksPage` 留了 `loader` 注入口，磁盘语义交给数据层的真实文件测试
+
+### 2026-12-03 · Fixed（真机 AAC 成品开头有个 2 字节伪帧）
+- **症状**：模拟器上一切正常，装到真机（荣耀 9X / 麒麟 810 / Android 10）后成品能播，但 `ffmpeg` 解码到第一帧就报 `Input buffer exhausted before END element found`，最后一包 `Invalid data found`。同时成品时长比源长 18ms
+- **根因**：华为的硬件 AAC 编码器会额外输出一个 `BUFFER_FLAG_CODEC_CONFIG` 样本（AudioSpecificConfig，2 字节），而模拟器的软件编码器不吐。`AacEncoder` 只看 `info.size > 0` 就写进 muxer，于是 mdat 里多了一条 2 字节的"帧"——解码器读到它必报错，它还白占 1024 帧的时长（23ms）（影响：`mobile/android/.../AacEncoder.kt`）
+- **改法**：写样本前跳过 `BUFFER_FLAG_CODEC_CONFIG`（配置数据已由 `addTrack(outputFormat)` 写进 `csd-0`，这也是 `MediaMuxer` 文档的明确要求）
+- **验证**：真机重跑自检，样本数 130 → 129、最小样本 2B → **278B**、时长误差 18ms → **5ms**；`ffmpeg` 完整解码零警告、解出 172 帧、220Hz/660Hz 能量差仍是 3.2dB（= `20·log10(0.7)`）
+- **自检加断言**：`EncoderSelfTest` 遍历样本报 `minSample`，小于 100B 直接判失败——这类"某个设备特有样本"只有设备侧自检能抓住，JVM 单测和模拟器都看不到
+- **记录**：`leadingSilence` 仍是 **46ms**，那是编码器真实的 priming（约 2112 样本），与伪帧无关
+
+### 2026-12-03 · Changed（离线混音 P1b：成品从 WAV 改压成 m4a，体积降到 1/7）
+- **混音成品改为 AAC-LC 单声道 96kbps 的 `.m4a`**：一首 3 分钟的歌从约 16MB 降到约 2MB（影响：新增 `AacEncoder.kt`、`AacFeed.kt`、`WavReader.kt`、`OfflineMixer.kt`、`KaraokeAudioPlugin.kt`、`audio_service.dart`、`sing_page.dart`、`review_sheet.dart`）
+- **分两遍而不是边混边编**：先按原逻辑混出临时 WAV，再整体编码，成功后删源。混音那段是能单测的纯运算，编码那段只能真机跑——分开之后前者出错单测能抓，后者出错退回 WAV 照常能听
+- **编码失败必须降级，不能报错**：`MediaCodec` 配错是静默失败（文件能生成但时长不对），所以编完回读容器时长，与源差超 200ms 就删产物抛异常；`OfflineMixer` 接住后返回 WAV（`format=wav`），面板照常能听，只提示"本次未压缩"。老设备没有 AAC 编码器时也走这条路
+- **`WavReader` 抽出共用**：混音循环与编码器都按块读同一个 WAV，`read` 的"不保证读满"语义用真实文件锁住（任意块大小读出的序列必须与整块一致）
+- **`AacFeed` 承接易错的算术**：帧→微秒时间戳（整数运算，避免逐块漂移）、一次读多少帧、输入缓冲能放多少帧（容量算出 0 会让喂数据的循环空转）
+- **面板区分两种成品**：`MixState.format` 为 `wav` 时说明"未能压成 AAC、体积偏大"，避免用户把降级当成失败
+- **真机验证（模拟器 arm64 / Android 16）**：新增 debug-only 的 `EncoderSelfTest`，用 `app_process` 把 APK 当 classpath 直接跑，绕开 UI——3s 正弦 264KB → **40KB**（95.9kbps，ffprobe 确认）；4s 端到端（AAC 伴奏解码 + 相加 + 编码）1.5s 完成、产物 52KB；用 220Hz 当伴奏 / 660Hz 当人声，带通测能量差 **3.1dB**，与 `20·log10(0.7)` 完全对上，证明增益与两轨混音都真的生效
+- **已知偏差**：AAC 编码器 priming 让成品开头多 **46ms 静音**（ffmpeg 独立测得 46.5ms），末尾再约 19ms 末块对齐。只听录音不可闻，P2 做视频作品时要按 edit list 抵消
+- 测试：Kotlin 22 → **41 项**（`WavReaderTest` 5、`AacFeedTest` 7、`OfflineMixerTest` 7：编码成功删临时 WAV、编码失败退回 WAV 且成品可听、混音/编码两阶段取消都清场、进度覆盖两段）、Flutter 102 → **103 项**（`review_sheet_test` +1：降级时说明未压缩且不报"失败"）
+
+### 2026-12-03 · Added（离线混音 P1a：唱完能听「人声 + 伴奏」）
+- **收尾后自动起混音**：`stopCapture` 之后在原生后台线程把录音与伴奏合成为一条成品，结果页先出分、混好后再把试听面板的「混音版」点亮（影响：`KaraokeAudioPlugin.kt`、新增 `OfflineMixer.kt`、`PcmMixer.kt`、`sing_page.dart`、`review_sheet.dart`）
+- **解码链路**：`MediaExtractor` → `MediaCodec` 解伴奏；输出可能是 48k 立体声，先降混（各声道**平均**，不是只取左声道——伴奏的贝斯和和声经常偏在一边）再线性插值重采样到 44.1k。重采样器**有状态**，块边界延续相位，否则每 1024 帧咔一下
+- **对齐规则**：以**录音长度**为基准，一次读一块人声、再读等长伴奏。录音本来就是按歌曲时间轴稀疏写的，两条时间轴天然同步，不需要时间戳插值；伴奏短了尾部按静音，长了直接截断
+- **混音参数**：人声 1.0 / 伴奏 0.7，Float 相加后硬限幅到 16bit。不做整体归一化（要扫两遍才知道峰值，而混音是边解边写）
+- **事件带 token**：`mixProgress` / `mixDone` 由原生反向推到 Dart，带自增 token；重唱之后上一遍的迟到结果会被丢弃，不会把旧成品当成新一遍的
+- **可测性**：`PcmMixer`（降混 / 重采样 / 相加）与 `MixEngine`（分块读写循环）只用 `java.io` 与数学，不碰 Android API。新增 Kotlin 单测 **17 项**（`PcmMixerTest` 11 + `MixEngineTest` 6，含「分块与整块结果一致」「短读补零」「超幅夹边界」「取消删半成品」）
+- **输出是 WAV 不是 m4a**：`MediaCodec` + `MediaMuxer` 配错是静默失败（文件能生成但时长不对），而本机 `flutter build` 被文件策略拦住（flutter 要重写 SDK 缓存里的 `engine.stamp`），验不了真机。先把能算错的部分做实，编码留 P1b。代价是一首 3 分钟约 16MB 缓存，与录音同量级
+- 测试：Flutter 95 → **102 项**（`audio_service_test` +3、`review_sheet_test` +4：混音就绪默认播成品、进行中显示进度、打开后完成不打断现场版、失败提示）、Kotlin 5 → **22 项**
+
 ### 2026-12-03 · Fixed（结果页没盖住底部控制区）
 - **症状**：唱完出分后，结果层只铺在歌词区里，底部「伴唱 / 结束」还露在外面——用户能点到已经失效的开关，视觉上也像"没唱完"（影响：`mobile/lib/features/sing/sing_page.dart`）
 - **改法**：结果层从歌词区的 `Stack` 提到页面级 `Stack`，`Positioned.fill` 连表头、进度条、控制区一起盖住；外层 `GestureDetector(behavior: opaque)` 吃掉下层点击，避免误触。内容包 `SafeArea` + `SingleChildScrollView`，矮屏 / 横屏不再溢出
