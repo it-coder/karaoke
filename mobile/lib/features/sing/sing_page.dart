@@ -1062,7 +1062,7 @@ class _SingPageState extends State<SingPage> {
           // 混音还在跑时不让保存：此刻只能拿到现场版（WAV），而用户点
           // 「保存作品」期待的是成品。等十几秒换一个 1/7 体积的成品，划算。
           final String? blocked = mix.running
-              ? '混音生成中 ${(mix.progress * 100).round()}%，完成后才能保存成品'
+              ? '混音生成中 ${(mix.progress * 100).round()}%，完成后才能保存'
               : null;
           return ResultOverlay(
             title: widget.song.title,
@@ -1089,24 +1089,22 @@ class _SingPageState extends State<SingPage> {
 
   /// 把这一遍的音频存进「我的作品」。
   ///
-  /// 优先存混音成品（m4a，3 分钟约 2MB）；混音失败或不支持时退回现场录音
-  /// （WAV，3 分钟约 16MB）——能留下总比留不下好，作品页会标明格式。
+  /// 混音就绪时**两条都存**：主音轨是混音成品（m4a，3 分钟约 2MB），副音轨是
+  /// 现场原声（WAV，3 分钟约 16MB）。这样作品列表仍然只有一行，回放时可以
+  /// 在两条之间切换——用户不必在保存那一刻做判断（那时他刚看完分数，最没
+  /// 判断力），事后随时能对比、能改主意。
+  ///
+  /// 混音失败或不支持时只有现场录音一条，作品页会标明格式。
   Future<void> _saveWork() async {
     if (_saving || _savedWork != null) return;
     final rec = _recording;
     if (rec == null) return;
 
     final mix = _mix.value;
-    final String sourcePath;
-    final String format;
-    if (mix.ready && mix.path != null) {
-      sourcePath = mix.path!;
-      // 老版本的原生实现不带 format 字段，默认按 m4a 处理（P1b 起的唯一产物）。
-      format = mix.format ?? 'm4a';
-    } else {
-      sourcePath = rec.path;
-      format = 'wav';
-    }
+    final hasMix = mix.ready && mix.path != null;
+    final sourcePath = hasMix ? mix.path! : rec.path;
+    // 老版本的原生实现不带 format 字段，默认按 m4a 处理（P1b 起的唯一产物）。
+    final format = hasMix ? (mix.format ?? 'm4a') : 'wav';
 
     setState(() => _saving = true);
     try {
@@ -1119,9 +1117,17 @@ class _SingPageState extends State<SingPage> {
         sungLines: sung.length,
         durationMs: rec.durationMs,
         format: format,
+        // 成品之外把原声也留下。源文件在 cacheDir，离开页面就会被清掉，
+        // 只有现在复制一份，作品才有"事后换回原声"的可能。
+        altSourcePath: hasMix ? rec.path : null,
+        altFormat: hasMix ? 'wav' : null,
       );
       _setIfMounted(() => _savedWork = work);
-      _showMessage(format == 'm4a' ? '已保存到我的作品' : '已保存到我的作品（现场版）');
+      _showMessage(
+        work.hasAlt
+            ? '已保存到我的作品（混音版 + 现场版）'
+            : (format == 'm4a' ? '已保存到我的作品' : '已保存到我的作品（现场版）'),
+      );
     } catch (e) {
       _showMessage('保存失败：${e is FileSystemException ? (e.message) : e}');
     } finally {

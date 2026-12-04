@@ -196,6 +196,122 @@ void main() {
     });
   });
 
+  group('双音轨', () {
+    test('成品与原声各存一份，索引里仍然只有一条记录', () async {
+      final mix = await makeSource('mix.m4a', bytes: 128);
+      final live = await makeSource('rec.wav', bytes: 512);
+      final repository = repo();
+      final work = await repository.save(
+        sourcePath: mix.path,
+        songTitle: '退出',
+        artist: '夏婉安',
+        score: 88,
+        sungLines: 12,
+        durationMs: 61000,
+        format: 'm4a',
+        altSourcePath: live.path,
+        altFormat: 'wav',
+      );
+
+      expect(work.hasAlt, isTrue);
+      expect(work.audioFile, endsWith('.m4a'));
+      expect(work.altAudioFile, endsWith('-live.wav'),
+          reason: '副音轨必须换名，否则同扩展名时会覆盖主音轨');
+      expect(work.altFormat, 'wav');
+      expect(work.totalBytes, 128 + 512);
+
+      final dir = Directory('${root.path}/works');
+      expect(await File('${dir.path}/${work.audioFile}').exists(), isTrue);
+      expect(await File('${dir.path}/${work.altAudioFile}').exists(), isTrue);
+
+      final all = await repository.loadAll();
+      expect(all, hasLength(1), reason: '两条音轨是一次演唱，不能拆成两条作品');
+      expect(all.single.hasAlt, isTrue);
+      expect(all.single.altBytes, 512);
+      expect(all.single.audioFile, work.audioFile);
+    });
+
+    test('删作品时两条音轨一起删掉', () async {
+      final mix = await makeSource('mix.m4a');
+      final live = await makeSource('rec.wav');
+      final repository = repo();
+      final work = await repository.save(
+        sourcePath: mix.path,
+        songTitle: '退出',
+        artist: '',
+        score: 88,
+        sungLines: 12,
+        durationMs: 61000,
+        format: 'm4a',
+        altSourcePath: live.path,
+        altFormat: 'wav',
+      );
+
+      await repository.delete(work);
+      final dir = Directory('${root.path}/works');
+      expect(await File('${dir.path}/${work.audioFile}').exists(), isFalse);
+      expect(await File('${dir.path}/${work.altAudioFile}').exists(), isFalse);
+      expect(await repository.loadAll(), isEmpty);
+    });
+
+    test('副音轨源文件不存在时降级成单音轨，不打断保存', () async {
+      final mix = await makeSource('mix.m4a', bytes: 64);
+      final work = await repo().save(
+        sourcePath: mix.path,
+        songTitle: '退出',
+        artist: '',
+        score: 88,
+        sungLines: 12,
+        durationMs: 61000,
+        format: 'm4a',
+        altSourcePath: '${root.path}/gone.wav',
+        altFormat: 'wav',
+      );
+
+      expect(work.hasAlt, isFalse);
+      expect(work.altBytes, 0);
+      expect(await repo().loadAll(), hasLength(1),
+          reason: '原声丢了也不该让整次保存失败');
+    });
+
+    test('副音轨文件被外部删掉后列表降级成单音轨', () async {
+      final mix = await makeSource('mix.m4a');
+      final live = await makeSource('rec.wav');
+      final repository = repo();
+      final work = await repository.save(
+        sourcePath: mix.path,
+        songTitle: '退出',
+        artist: '',
+        score: 88,
+        sungLines: 12,
+        durationMs: 61000,
+        format: 'm4a',
+        altSourcePath: live.path,
+        altFormat: 'wav',
+      );
+      await File('${root.path}/works/${work.altAudioFile}').delete();
+
+      final all = await repository.loadAll();
+      expect(all, hasLength(1));
+      expect(all.single.hasAlt, isFalse,
+          reason: '留着"可切换"的假象，点开才发现打不开，比少一条更糟');
+    });
+
+    test('老索引没有 alt 字段时按单音轨读', () async {
+      final dir = Directory('${root.path}/works');
+      await dir.create(recursive: true);
+      await File('${dir.path}/1.m4a').writeAsBytes([1, 2, 3]);
+      await File('${dir.path}/index.json').writeAsString(jsonEncode([
+        {'id': '1', 'audio': '1.m4a', 'title': '旧作品', 'score': 80},
+      ]));
+
+      final all = await repo().loadAll();
+      expect(all.single.hasAlt, isFalse);
+      expect(all.single.altFormat, isNull);
+      expect(all.single.totalBytes, all.single.bytes);
+    });
+  });
+
   group('容错', () {
     test('索引损坏时返回空列表并把坏文件留档', () async {
       final dir = Directory('${root.path}/works');

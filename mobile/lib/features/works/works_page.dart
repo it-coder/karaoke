@@ -53,6 +53,20 @@ class _WorksPageState extends State<WorksPage> {
 
   Future<void> _play(Work work) async {
     final path = _repo.resolvedAudioPath(work) ?? await _repo.audioPathOf(work);
+    final tracks = <ReviewTrack>[
+      ReviewTrack(label: work.mixed ? '混音版' : '现场版', path: path),
+    ];
+    if (work.hasAlt) {
+      final alt =
+          _repo.resolvedAltPath(work) ?? await _repo.altAudioPathOf(work);
+      final altLabel = work.altFormat == 'm4a' ? '混音版' : '现场版';
+      tracks.add(ReviewTrack(
+        // 极端情况（两条同格式）下加后缀，避免 chips 出现两个一样的标签，
+        // 那样点了也分不清切没切。
+        label: altLabel == tracks.first.label ? '另一版' : altLabel,
+        path: alt,
+      ));
+    }
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -60,7 +74,8 @@ class _WorksPageState extends State<WorksPage> {
       backgroundColor: Colors.transparent,
       builder: (_) => ReviewSheet(
         audio: _audio,
-        // 作品已经是"成品"，没有混音版/现场版可切，所以不传 mix。
+        // 作品的两条音轨都已经落盘，是静态列表，不走混音进度那套。
+        tracks: tracks,
         recording: Recording(
           path: path,
           durationMs: work.durationMs,
@@ -123,7 +138,7 @@ class _WorksPageState extends State<WorksPage> {
             builder: (_, snapshot) {
               final works = snapshot.data;
               if (works == null || works.isEmpty) return const SizedBox.shrink();
-              final total = works.fold<int>(0, (sum, w) => sum + w.bytes);
+              final total = works.fold<int>(0, (sum, w) => sum + w.totalBytes);
               return Padding(
                 padding: const EdgeInsets.only(right: 16),
                 child: Center(
@@ -264,7 +279,12 @@ class _WorksPageState extends State<WorksPage> {
   String _captionOf(Work work) {
     final parts = <String>[
       if (work.scored) '${work.grade} · ${work.score} 分' else '未计分',
-      work.mixed ? '混音版（人声 + 伴奏）' : '现场版（未与伴奏混音，体积偏大）',
+      if (work.hasAlt)
+        '两条音轨可切换（混音版 + 现场版）'
+      else if (work.mixed)
+        '混音版（人声 + 伴奏）'
+      else
+        '现场版（未与伴奏混音，体积偏大）',
       '${formatDate(work.createdAt)} 保存',
     ];
     return parts.join(' · ');
@@ -295,7 +315,10 @@ String workSubtitle(Work work) {
   final parts = <String>[
     if (work.artist.trim().isNotEmpty) work.artist.trim(),
     formatDuration(work.durationMs),
-    work.mixed ? '混音版' : '现场版',
+    if (work.hasAlt)
+      '混音版 + 现场版'
+    else
+      work.mixed ? '混音版' : '现场版',
     formatDate(work.createdAt),
   ];
   return parts.join(' · ');

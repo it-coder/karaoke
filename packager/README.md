@@ -1,27 +1,52 @@
-# packager —— karaoke-gen 产物 → `song.kpkg`
+# packager — karaoke-gen 产物 → `song.kpkg`
 
 把 `karaoke-gen` 的一次运行产物目录打包成端侧可消费的 `song.kpkg`。
-**它不是 App 的一部分**，在 PC 上离线运行，产出物通过 WebDAV 投递到手机/TV（见 ADR-007）。
+**它不是 App 的一部分**，在 PC 上离线运行，产出物通过 WebDAV 投递到手机 / TV（见 ADR-007）。
 
-格式契约：`../docs/design/kpkg-format.md`
-决策依据：ADR-003（时间轴）、ADR-004（参考音高）、ADR-008（本工具）
+格式契约：`../docs/design/kpkg-format.md`；决策依据：ADR-003（时间轴）、ADR-004（参考音高）、ADR-008（本工具）、ADR-011（评分参考数据）、ADR-012（词轴对齐）。
 
-## 依赖
+## 一、本地安装
+
+### 1. 依赖
 
 - Python ≥ 3.10
-- `ffmpeg` / `ffprobe` 在 PATH 中（解码人声 stem、读取时长）
-- `numpy`（音高分析的向量化运算）
-
-```bash
-# 本仓库位于 exFAT 卷，venv 里的 ensurepip 会被沙箱挡住，因此用 --target 安装：
-python3 -m pip install --target packager/.deps numpy pytest
-```
+- `ffmpeg` / `ffprobe` 在 `PATH` 中（解码人声 stem、读取时长）
+- `numpy`（音高分析的向量化运算），开发测试另需 `pytest`
 
 打包器**不依赖 librosa**：YIN 用 numpy 自己实现，避免为一次离线任务拉几百 MB 依赖。
 
-## 用法
+### 2. 安装到项目内 `.deps`
 
-统一入口 `packager/run.sh`（自动设好 `PYTHONPATH`）：
+本仓库位于 exFAT 卷，venv 里的 `ensurepip` 会被沙箱挡住，因此用 `--target` 方式安装：
+
+```bash
+cd karaoke
+python3 -m pip install --target packager/.deps numpy pytest
+```
+
+`run.sh` 会自动把 `packager/.deps` 与 `packager/src` 加进 `PYTHONPATH`。脚本默认解释器是 `python3.12`；本机若只有其他版本，用环境变量覆盖：
+
+```bash
+PYTHON=python3 ./packager/run.sh --version
+```
+
+也可安装为 Python 包（`pyproject.toml` 已声明 `karaoke-packager` 控制台命令）：
+
+```bash
+python3 -m pip install -e ./packager
+karaoke-packager --version
+```
+
+### 3. 验证安装
+
+```bash
+./packager/run.sh --version                                  # 输出 karaoke-packager 0.1.0
+cd packager && PYTHONPATH=.deps:src .deps/bin/pytest -q      # 93 项测试
+```
+
+## 二、使用手册
+
+统一入口 `packager/run.sh`（自动设好 `PYTHONPATH`）。**标准三步**：先探测、再打包、最后校验。
 
 ```bash
 # 1) 先看探测到什么，不打包

@@ -59,6 +59,7 @@ void main() {
     String format = 'm4a',
     int durationMs = 192000,
     DateTime? at,
+    bool withAlt = false,
   }) {
     return Work(
       id: '${at?.millisecondsSinceEpoch ?? 1}',
@@ -72,6 +73,9 @@ void main() {
       audioFile: '1.$format',
       format: format,
       bytes: 2048,
+      altAudioFile: withAlt ? '1-live.wav' : null,
+      altFormat: withAlt ? 'wav' : null,
+      altBytes: withAlt ? 4096 : 0,
     );
   }
 
@@ -123,6 +127,13 @@ void main() {
         '夏婉安 · 3:12 · 混音版 · 12-04 08:05',
       );
     });
+
+    test('双音轨作品的副标题标明两条都可听', () {
+      expect(
+        workSubtitle(make(withAlt: true)),
+        '夏婉安 · 3:12 · 混音版 + 现场版 · 12-04 08:05',
+      );
+    });
   });
 
   group('页面', () {
@@ -151,6 +162,14 @@ void main() {
       expect(find.text('D'), findsNothing);
     });
 
+    testWidgets('总占用把两条音轨都算进去', (tester) async {
+      await pumpPage(tester, works: [make(withAlt: true)]);
+
+      // 2048 + 4096 = 6144 → 6 KB。只算主音轨会显示 2 KB。
+      expect(find.textContaining('6 KB'), findsOneWidget);
+      expect(find.textContaining('1 首'), findsOneWidget);
+    });
+
     testWidgets('点条目打开回放面板，标题用歌名', (tester) async {
       final audio = _FakeAudio();
       await pumpPage(tester, audio: audio, works: [make()]);
@@ -168,6 +187,28 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(audio.closeCount, greaterThanOrEqualTo(1));
+    });
+
+    testWidgets('双音轨作品回放：默认成品，可切到现场版', (tester) async {
+      final audio = _FakeAudio();
+      await pumpPage(tester, audio: audio, works: [make(withAlt: true)]);
+
+      await tester.tap(find.text('退出'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(audio.opened, endsWith('1.m4a'));
+
+      await tester.tap(find.text('现场版'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(audio.opened, endsWith('1-live.wav'));
+      expect(audio.opened, isNot(endsWith('1.m4a')));
+
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
     });
 
     testWidgets('滑动删除会先弹确认框，取消后条目还在', (tester) async {

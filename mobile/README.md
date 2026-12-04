@@ -1,4 +1,117 @@
-# karaoke mobile — 一期手机端主体功能
+# karaoke mobile — Flutter 手机端
+
+家庭 K 歌 App 的手机端实现：曲库浏览与导入、伴奏播放、逐字歌词高亮、演唱采集、评分、录音试听与作品沉淀。Rust 核心引擎见 [`../core/`](../core/README.md)，PC 侧打包工具见 [`../packager/`](../packager/README.md)。
+
+## 一、本地编译
+
+### 1. 环境准备
+
+| 组件 | 本机默认路径 / 版本 |
+|---|---|
+| Flutter | `/Users/lih/.sdk/flutter`（3.50.1 / Dart 3.14.0） |
+| Android SDK | `/Users/lih/.sdk/android-sdk`（platform 36、build-tools 36.0.0、NDK 28.2.13676358） |
+| JDK | `/Users/lih/Library/Java/JavaVirtualMachines/liberica-17.0.16`（17） |
+| Rust | 1.95 + target `aarch64-linux-android`，用于产出 `libkaraoke_core.so` |
+
+```bash
+export PATH=/Users/lih/.sdk/flutter/bin:$PATH
+flutter pub get
+```
+
+### 2. Flutter 侧检查
+
+```bash
+flutter analyze                 # 无 error / warning（仅 material.dart 弃用提示）
+flutter test                    # 139 项通过
+```
+
+Android 原生层单测（纯 JVM，不需要设备）：
+
+```bash
+cd android && ./gradlew :app:testDebugUnitTest   # 41 项通过
+```
+
+### 3. 打 APK（必须走项目根脚本）
+
+```bash
+cd ..                              # 回到 karaoke/
+./scripts/build_android.sh         # 1) Rust → jniLibs/arm64-v8a/libkaraoke_core.so
+./scripts/build_apk.sh release     # 2) → dist/karaoke-0.1.0-arm64-v8a-release.apk
+./scripts/build_apk.sh debug       #    debug 变体
+```
+
+> **不要直接 `flutter build apk`**：会踩 exFAT 卷的 AppleDouble 文件导致资源合并失败，以及 ABI 过滤被 Flutter Gradle 插件覆盖（体积从 19.4MB 涨到 52.5MB，运行期 dlopen 失败）。脚本已自动 rsync 到 APFS 临时目录并带 `-Pdisable-abi-filtering=true`。
+>
+> 改过 `core/` 必须先重跑 `build_android.sh`，否则 App 卡在启动页并报 `Content hash on Dart side (...) is different from Rust side (...)`。
+
+产物默认只含 `arm64-v8a`。iOS 工程目前**未构建**：`AppDelegate.swift` 的插件注册未接，WebDAV 所需 ATS 例外也未配。
+
+### 4. 桥接代码生成（改 `core/src/api.rs` 后必做）
+
+```bash
+cd ..                                   # karaoke/ 根目录
+flutter_rust_bridge_codegen generate
+```
+
+配置见 `../flutter_rust_bridge.yaml`；生成物 `lib/core/api.dart`、`api.freezed.dart`、`frb_generated*.dart` 与 `ios/Runner/bridge_generated.h` 禁止手改。修改后回到第 3 步重新构建。
+
+## 二、使用手册
+
+### 1. 安装与首次导入
+
+1. 安装 `dist/karaoke-0.1.0-arm64-v8a-release.apk`；
+2. 曲库页右上角 → **WebDAV 设置**：填地址、账号、密码 → **测试连接**；
+   - 成功会显示 `DAV 1,2 · 3 首可导入 · 共 5 个条目` 之类的摘要；
+   - `目录为空` = 路径空 / 填到空目录；`N 个条目，但没有 .kpkg` = 地址大概率填到了上一级。
+3. 返回曲库 → 右上角导入图标 → 列出远端 `.kpkg` → 单首导入或「全部导入」；
+4. 导入完成后曲库自动刷新，点歌即进入演唱页。
+
+正式包只能走 WebDAV；`adb push` + `run-as` 只对 debug 包可用。
+
+### 2. 联调 WebDAV 服务
+
+```bash
+# 项目根执行，把 dist/ 作为远端目录
+python3 scripts/dev/webdav_server.py --dir dist --port 8099 \
+  --user karaoke --password karaoke
+
+# 模拟器用 adb reverse，App 里填 http://127.0.0.1:8099/
+adb reverse tcp:8099 tcp:8099
+```
+
+详见 [`../scripts/README.md`](../scripts/README.md) 与下文「WebDAV 导入」章节（含坚果云限制与目录语义）。
+
+### 3. 曲库页
+
+- 列出本地 `.kpkg`，显示歌名 / 歌手 / 时长；
+- 右上角可进入 WebDAV 设置、导入页；
+- 点任意一首进入演唱页。
+
+### 4. 演唱页
+
+1. 选择伴奏 / 原唱：包内有 `vocal.m4a` 时，播放器中可切换原唱（导唱）与伴奏，切轨不重新解码、不同步丢失；
+2. 播放伴奏：逐字歌词按词轴高亮——唱过的字保持金色，当前字扫光，未唱字淡显；
+3. 开始演唱：麦克风采集，时间戳以歌曲轴为基准，中途起录不与歌词错位；
+4. 结束并评分：结果页显示总分与逐行表现。
+
+进度条、逐字扫光与评分面板各自订阅 `ValueNotifier`，播放中不会整页重建。
+
+### 5. 结果页与作品
+
+- **试听**：结果页可切「混音版 / 现场版」。现场版是麦克风原声——外放时会拾到伴奏，戴耳机则是干声；混音版是录音与伴奏离线合成（人声 1.0 / 伴奏 0.7，AAC-LC 96kbps `.m4a`，失败自动降级 WAV）。外放录音的混音版**物理上劣于**现场版（梳状滤波 + 削波），不是 bug。
+- **保存作品**：点「保存作品」把音频与成绩一起存到 `documents/works/`。混音就绪时主音轨（`<id>.m4a`）与副音轨（`<id>-live.wav`）都留，回放时再切；混音失败时只存现场版 WAV。混音**进行中**禁止保存。
+- **我的作品**：列表显示等级徽章（S/A/B/C/D，≥90/80/70/60）、歌名、歌手、时长、格式、时间与分数；点开回放，左滑删除带确认框。录音在 `cacheDir`，重唱或退出即删；作品在 `documents/`，只有用户主动删才消失。
+
+### 6. 当前体验限制
+
+- 平台层仍写死 `midi=60`，评分不反映真实演唱质量（音高提取待 ADR-006 落地）；
+- 演唱入口还是三个独立按钮，播放 / 开始 / 结束评分不联动；
+- 未开麦也可能出分（`_simulatedSamples()` 用参考音高伪造采样）；
+- 倒数 / 制作信息行会计 0 分；
+- 耳返延迟未满足 <30ms 目标；变速通路已通但无 UI 入口；
+- 仅支持 arm64-v8a；WebDAV 凭证明文存 `shared_preferences`，导入无断点续传。
+
+## 三、实现与验证记录（原始技术笔记）
 
 ## 当前实现范围
 
@@ -31,7 +144,7 @@
 自动化验证：
 
 - `cargo test`：23 项通过；
-- `flutter test`：103 项通过（歌词排版 5 + 结果页 8 + 混音与试听 12 + 其余若干）；
+- `flutter test`：139 项通过（歌词排版 5 + 结果页 13 + 混音与试听 17 + 作品存储 16 + 其余若干）；
 - `./gradlew :app:testDebugUnitTest`：41 项通过（WAV 布局 5 + 混音数学 11 + 混音循环 6 +
   WAV 读取 5 + 编码换算 7 + 混音编排 7）；
 - `flutter analyze`：无 error / warning（仅 `material.dart` 弃用提示，全项目一致）。
@@ -135,21 +248,34 @@ adb shell "CLASSPATH=$APK app_process /system/bin com.karaoke.app.EncoderSelfTes
 
 ```
 documents/works/
-├── index.json              # 索引（数组，每条一首作品）
-├── 1796294835849.m4a       # 混音成品（首选）
-└── 1796294900123.wav       # 混音失败时的降级产物
+├── index.json                    # 索引（数组，每条一首作品）
+├── 1796294835849.m4a             # 主音轨：混音成品（首选）
+├── 1796294835849-live.wav        # 副音轨：现场原声（与主音轨同一条记录）
+└── 1796294900123.wav             # 混音失败时只有这一条
 ```
 
+- **一条作品两条音轨**：混音就绪时保存两条——主音轨是成品（`<id>.m4a`），副音轨是现场
+  原声（`<id>-live.wav`）。索引里仍然只有一条记录，回放时在面板里切换。**保存时不问用户
+  选哪个**：那一刻他刚看完分数，最没判断力；两条都留，决策推迟到他自己听得出来的时候。
+- **副音轨必须换名**：同扩展名时若都用 `<id>.<ext>`，第二次复制会覆盖第一次，最后只剩
+  一条却写着两条。
+- **副音轨一律降级**：源文件不存在或复制失败时只存主音轨；`loadAll()` 发现副音轨文件丢了
+  就返回 `withoutAlt()` 的副本。留着「可切换」的假象、点开才发现打不开，比少一条更糟。
 - **索引只存文件名**，不存绝对路径：应用私有目录的绝对路径会在重装/升级后变化，
   存绝对路径会让所有作品同时失效。取用时由 `WorkRepository.resolvedAudioPath()` 拼。
 - **原子写**：`index.json.tmp` → rename。直接覆写时进程被杀会丢掉整张列表。
   写操作还串行化（`_serialized`），连点两下保存不会互相覆盖。
 - **保存是复制**：源文件在 cache 里归演唱页管，挪走会让它的清理逻辑与试听指向空路径。
+  原声也必须现在复制——离开页面 cache 就清了，副音轨再也补不回来。
 - **混音生成中禁止保存**：此时只有现场版 WAV（5.3MB/分钟），而用户期待的是成品。
   混音**失败**时才允许存现场版，作品页标明格式。
 - **删除先改索引再删文件**：反过来一旦写索引失败会留下"索引有、文件没有"的死条目。
 - **坏数据降级**：索引损坏 → 复制 `.bad` 留档当空列表；单条缺字段 → 跳过；
   音频不存在 → 不列出；`grade` 缺失 → 按分数补算。打不开列表比丢一条更糟。
+
+> **外放录音的混音版会劣于现场版**，这是物理限制不是 bug：麦克风已经录到伴奏，再叠加
+> 干净伴奏会形成梳状滤波（5–30ms 声学延迟），固定增益相加还会削波。两条音轨并存至少
+> 让用户能选到好的那条。详见 `ADR-014` 第 11 条。
 
 评级 `gradeFor()` 给 S/A/B/C/D（≥90/80/70/60），阈值必须与 `ResultSummary.commentFor`
 的分档一致，否则会出现「90 分评 S 但文案说唱得不错」。

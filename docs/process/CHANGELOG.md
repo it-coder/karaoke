@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+### 2026-12-04 · Added（子工程 README：每个目录都有本地编译与使用手册）
+- 新增仓库根 `README.md` 作为工程导航：子工程一览、数据链路、完整构建顺序、工具链默认值、两条硬约束、用户视角使用路径（影响：文档；关联：`sessions/2026-12-04-readme-documentation.md`）
+- 新增 `core/README.md`：宿主机构建 / Android + iOS 交叉编译 / frb codegen / `inspect_kpkg` 与 `bench_hot` 用法 / 对外 API 表与 `&KpkgSession` 借用约定（影响：文档）
+- 新增 `scripts/README.md`：脚本清单、APK 构建环境变量、APFS 与 ABI 两条硬约束、样例包 / WebDAV / 性能复测 / 真机自检（影响：文档）
+- 新增 `dist/README.md`：产物命名与生成命令、导入方式、被 `.gitignore` 忽略的说明（影响：文档）
+- `mobile/README.md`、`packager/README.md` 前置「本地编译 / 本地安装 + 使用手册」章节，原有技术记录完整保留；补充 `run.sh` 的 `PYTHON` 覆盖方式（影响：文档）
+- 未改任何代码，未重跑构建与测试
+
+### 2026-12-04 · Changed（一条作品两条音轨：保存时不选，回放时切）
+- **混音就绪时保存两条音轨**：主音轨是混音成品（`<id>.m4a`），副音轨是现场原声（`<id>-live.wav`）。索引里仍然只有一条记录，新增可选字段 `altAudio` / `altFormat` / `altBytes`（影响：`data/work.dart`、`data/work_repository.dart`、`features/sing/review_sheet.dart`、`features/works/works_page.dart`、`features/sing/sing_page.dart`）
+- **为什么不做「保存时二选一」**：保存那一刻用户刚看完分数，注意力在成绩上，而且「混音版 / 现场版」这组词本身需要解释——让他在最没判断力的时候做一个听不懂的选择等于随机。正确的位置是试听时（结果页已经有音源切换），两条都留下才能把决策推迟到他有判断力的时候
+- **为什么不拆成两条作品**：一次演唱就是一件事，拆开之后列表里会出现歌名、分数、时间完全相同的两行，用户分不清也删不干净
+- **副音轨命名加 `-live` 后缀**：同扩展名时若都用 `<id>.<ext>`，第二次复制会覆盖第一次，最后只剩一条却写着两条
+- **`ReviewSheet` 支持静态音轨列表**：新增 `ReviewTrack` 与 `tracks` 参数，作品回放直接给两条；选中态从 `bool _mixed` 改成 `String _selected`——演唱页的音轨列表会随混音完成变长（混音版插到前面），用下标的话用户正在听的那条会悄悄换掉
+- **副音轨一律降级、绝不阻断保存**：源文件不存在或复制失败时只存主音轨；`loadAll()` 发现副音轨文件丢了就返回 `withoutAlt()` 的副本。留着「可切换」的假象、点开才发现打不开，比直接少一条更糟
+- **总占用改用 `totalBytes`**：只算主音轨会让列表顶部的体积明显小于实际目录大小
+- **记录外放录音的根因**：混音版劣于现场版不是编码器问题——麦克风已录到伴奏，叠加干净伴奏形成梳状滤波（5–30ms 声学延迟），固定增益相加还必然削波。详见 `ADR-014` 第 11 条与 `sessions/2026-12-04-dual-track.md`
+- 测试：Flutter 129 → **139 项**（`work_repository_test` +5：双音轨存取、删除两条一起删、副音轨缺失降级、副音轨被删后列表降级、老索引兼容；`works_page_test` +2：双音轨副标题与总占用、回放切音轨；`review_sheet_test` +2：静态双音轨切换、单音轨不显示切换）
+- **已知代价**：WAV 5.3MB/分钟，一首 4 分钟两条合计约 24MB；削波尚未修，外放时混音版仍劣于现场版
+
 ### 2026-12-04 · Added（作品化 P2：唱完能存下来，有评级，有历史）
 - **结果页新增「保存作品」**：把这一遍的音频与成绩存进「我的作品」。优先存混音成品（m4a，3 分钟约 2MB），混音失败则降级存现场版 WAV（作品页标明格式）。存完按钮变「已保存」并禁用，一次演唱只对应一份作品（影响：新增 `data/work.dart`、`data/work_repository.dart`、`features/works/works_page.dart`，改动 `result_overlay.dart`、`sing_page.dart`、`library_page.dart`、`review_sheet.dart`）
 - **混音生成中禁止保存**：此时只能拿到现场版 WAV，而用户期待的是成品；按钮禁用并显示「混音生成中 45%，完成后才能保存成品」，进度走 `ValueListenableBuilder` 实时更新

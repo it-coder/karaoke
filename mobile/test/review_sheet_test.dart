@@ -280,4 +280,51 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     mix.dispose();
   });
+
+  // ---- 作品回放的双音轨（P2.1）--------------------------------------------
+
+  testWidgets('作品回放：两条固定音轨，默认第一条，可切第二条', (tester) async {
+    final audio = _FakeAudio();
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      tracks: const [
+        ReviewTrack(label: '混音版', path: '/tmp/work.m4a'),
+        ReviewTrack(label: '现场版', path: '/tmp/work-live.wav'),
+      ],
+      headerTitle: '退出',
+    )));
+    await tester.pump();
+
+    // 默认播主音轨（成品），标题用歌名而不是"混音版"。
+    expect(audio.lastOpenPath, '/tmp/work.m4a');
+    expect(find.text('退出'), findsOneWidget);
+    expect(find.text('混音版'), findsOneWidget);
+
+    await tester.tap(find.text('现场版'));
+    await tester.pump();
+    expect(audio.lastOpenPath, '/tmp/work-live.wav');
+    expect(audio.openCount, 2);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('作品只有一条音轨时不显示切换', (tester) async {
+    final audio = _FakeAudio();
+    await tester.pumpWidget(_host(ReviewSheet(
+      audio: audio,
+      recording: _recording,
+      tracks: const [
+        ReviewTrack(label: '现场版', path: '/tmp/work.wav'),
+      ],
+      headerTitle: '泡沫',
+    )));
+    await tester.pump();
+
+    expect(audio.lastOpenPath, '/tmp/work.wav');
+    // 只有一个 chip 就没有"切换"的意义，直接不渲染这一行。
+    expect(find.text('现场版'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }

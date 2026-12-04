@@ -6,6 +6,19 @@ import 'package:flutter/services.dart';
 
 import 'package:karaoke_mobile/services/audio_service.dart';
 
+/// 面板里可切换的一条音轨。
+///
+/// 演唱页的音轨是**动态**的（混音在后台跑，跑完才多一条），所以那里走 [MixState]；
+/// 作品页的音轨是**静态**的（保存时就把两条都放进作品目录了），直接给一个列表。
+/// 两种场景共用同一套切换 UI，避免"结果页能切、作品页不能切"的不一致。
+@immutable
+class ReviewTrack {
+  final String label;
+  final String path;
+
+  const ReviewTrack({required this.label, required this.path});
+}
+
 /// 演唱结束后的现场录音试听面板（P0.5）。
 ///
 /// 播的是[录音文件][Recording]，不是伴奏：外放唱歌时麦克风会同时拾到伴奏，
@@ -20,6 +33,9 @@ class ReviewSheet extends StatefulWidget {
 
   /// 混音进度与结果。为空表示不支持（测试或旧平台），只显示现场版。
   final ValueListenable<MixState>? mix;
+
+  /// 固定音轨列表。给了它就忽略 [mix]，用于作品回放（两条音轨都已落盘）。
+  final List<ReviewTrack>? tracks;
 
   /// 打开后自动播放。点「回放」的人本来就想马上听到。
   final bool autoPlay;
@@ -36,6 +52,7 @@ class ReviewSheet extends StatefulWidget {
     required this.audio,
     required this.recording,
     this.mix,
+    this.tracks,
     this.autoPlay = true,
     this.headerTitle,
     this.caption,
@@ -53,23 +70,49 @@ class _ReviewSheetState extends State<ReviewSheet> {
   bool _dragging = false;
   bool _closing = false;
 
-  /// 当前播的是混音版还是现场版。
-  bool _mixed = false;
+  /// 当前选中的音轨标签。
+  ///
+  /// 存标签而不是下标：演唱页的音轨列表会随混音完成**变长**（现场版 → 混音版
+  /// 插到前面），用下标的话列表一变，用户正在听的那条就悄悄换了。标签是稳定的。
+  String _selected = '现场版';
+
   MixState _mix = MixState.idle;
 
   int get _durationMs => widget.recording.durationMs;
 
-  String get _path =>
-      _mixed && _mix.path != null ? _mix.path! : widget.recording.path;
+  /// 当前可选的音轨。显式 [ReviewSheet.tracks] 优先，否则由录音 + 混音状态推导。
+  List<ReviewTrack> get _tracks {
+    final explicit = widget.tracks;
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+    return [
+      if (_mix.ready) ReviewTrack(label: '混音版', path: _mix.path!),
+      ReviewTrack(label: '现场版', path: widget.recording.path),
+    ];
+  }
+
+  String get _path {
+    for (final track in _tracks) {
+      if (track.label == _selected) return track.path;
+    }
+    return _tracks.first.path;
+  }
+
+  bool get _mixed => _selected == '混音版';
 
   @override
   void initState() {
     super.initState();
+    final explicit = widget.tracks;
+    if (explicit != null && explicit.isNotEmpty) {
+      _selected = explicit.first.label;
+    }
     final listenable = widget.mix;
     if (listenable != null) {
       _mix = listenable.value;
       // 已经混好就直接给混音版：那是用户想要的成品。
-      _mixed = _mix.ready;
+      if (explicit == null || explicit.isEmpty) {
+        _selected = _mix.ready ? '混音版' : '现场版';
+      }
       listenable.addListener(_onMixChanged);
     }
     unawaited(_open());
@@ -99,13 +142,14 @@ class _ReviewSheetState extends State<ReviewSheet> {
   }
 
   /// 切换音源。保持当前进度与播放状态，避免"点了切换就从头开始"。
-  Future<void> _switchSource(bool mixed) async {
-    if (mixed == _mixed) return;
-    if (mixed && !_mix.ready) return;
+  Future<void> _switchSource(String label) async {
+    if (label == _selected) return;
+    // 目标音轨不存在就不动：混音还没跑完时点了也没东西可放。
+    if (!_tracks.any((t) => t.label == label)) return;
     final wasPlaying = _snap.playing;
     final position = _snap.positionMs;
     setState(() {
-      _mixed = mixed;
+      _selected = label;
       _ready = false;
       _error = null;
     });
@@ -237,7 +281,7 @@ class _ReviewSheetState extends State<ReviewSheet> {
                 ),
               ],
             ),
-            if (widget.mix != null) _mixRow(),
+            if (widget.mix != null || _tracks.length > 1) _trackRow(),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 18),
@@ -333,20 +377,21 @@ class _ReviewSheetState extends State<ReviewSheet> {
   }
 
   /// 音源切换 / 混音进度。混音没就绪时只显示进度，不给一个点了没反应的开关。
-  Widget _mixRow() {
-    final mix = _mix;
-    if (mix.ready) {
+  Widget _trackRow() {
+    final tracks = _tracks;
+    if (tracks.length > 1) {
       return Padding(
         padding: const EdgeInsets.only(top: 8),
-        child: Row(
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 6,
           children: [
-            _sourceChip('混音版', true),
-            const SizedBox(width: 8),
-            _sourceChip('现场版', false),
+            for (final track in tracks) _sourceChip(track.label),
           ],
         ),
       );
     }
+    final mix = _mix;
     if (mix.running) {
       return Padding(
         padding: const EdgeInsets.only(top: 10),
@@ -381,10 +426,10 @@ class _ReviewSheetState extends State<ReviewSheet> {
     return const SizedBox.shrink();
   }
 
-  Widget _sourceChip(String label, bool mixed) {
-    final selected = _mixed == mixed;
+  Widget _sourceChip(String label) {
+    final selected = _selected == label;
     return GestureDetector(
-      onTap: () => unawaited(_switchSource(mixed)),
+      onTap: () => unawaited(_switchSource(label)),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
         decoration: BoxDecoration(

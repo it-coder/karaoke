@@ -31,10 +31,23 @@ class Work {
   /// （`/data/user/0/...` 与 `/data/data/...` 之间跳），存绝对路径会全部失效。
   final String audioFile;
 
-  /// `m4a`（混音成品）或 `wav`（混音失败时的降级产物）。
+  /// 主音轨容器：`m4a`（混音成品）或 `wav`（混音失败时的降级产物）。
   final String format;
 
   final int bytes;
+
+  /// 副音轨文件名（相对作品目录）。为空表示这条作品只有一条音轨。
+  ///
+  /// 为什么不拆成两条作品：一次演唱就是一件事。拆开之后列表里会出现歌名、
+  /// 分数、时间完全相同的两行，用户分不清哪条是哪条，删除也容易删错。
+  /// 两条音轨挂在同一条记录上，回放时切换，列表仍然是一行。
+  final String? altAudioFile;
+
+  /// 副音轨容器：`wav`（现场原声）或 `m4a`。
+  final String? altFormat;
+
+  /// 副音轨字节数。0 表示没有副音轨。
+  final int altBytes;
 
   const Work({
     required this.id,
@@ -48,12 +61,40 @@ class Work {
     required this.audioFile,
     required this.format,
     required this.bytes,
+    this.altAudioFile,
+    this.altFormat,
+    this.altBytes = 0,
   });
 
   bool get scored => score > 0;
 
-  /// 是不是混音成品。`false` 表示只是现场录音，体积大、音质是"现场感"。
+  /// 主音轨是不是混音成品。`false` 表示只是现场录音，体积大、音质是"现场感"。
   bool get mixed => format == 'm4a';
+
+  /// 有没有第二条音轨可切。
+  bool get hasAlt => altAudioFile != null && altAudioFile!.isNotEmpty;
+
+  /// 两条音轨加起来的占用。列表顶部的总占用必须用它，否则存了原声之后
+  /// 显示的体积会明显小于实际目录大小。
+  int get totalBytes => bytes + altBytes;
+
+  /// 副音轨文件丢了时降级成单音轨。
+  ///
+  /// 触发场景：用户清过目录、复制被中断、索引是手改的。不降级的话列表会显示
+  /// "可切换"，点过去才发现打不开——那是最难解释的一类错误。
+  Work withoutAlt() => Work(
+        id: id,
+        songTitle: songTitle,
+        artist: artist,
+        score: score,
+        grade: grade,
+        sungLines: sungLines,
+        durationMs: durationMs,
+        createdAt: createdAt,
+        audioFile: audioFile,
+        format: format,
+        bytes: bytes,
+      );
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -67,6 +108,9 @@ class Work {
         'audio': audioFile,
         'format': format,
         'bytes': bytes,
+        if (hasAlt) 'altAudio': altAudioFile,
+        if (hasAlt) 'altFormat': altFormat,
+        if (hasAlt) 'altBytes': altBytes,
       };
 
   /// 解析一条索引记录。缺关键字段返回 null——单个坏条目不该让整张列表消失。
@@ -77,6 +121,10 @@ class Work {
       return null;
     }
     final score = (json['score'] as num?)?.toInt() ?? 0;
+    // 副音轨字段是 P2.1 才加的：老索引没有它们，读出来就是"单音轨"，
+    // 不需要迁移——`hasAlt` 为 false 时所有展示都退回单音轨文案。
+    final altAudio = json['altAudio'];
+    final alt = altAudio is String && altAudio.isNotEmpty ? altAudio : null;
     return Work(
       id: id,
       songTitle: json['title'] as String? ?? '未知歌曲',
@@ -93,6 +141,9 @@ class Work {
       audioFile: audio,
       format: json['format'] as String? ?? 'm4a',
       bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+      altAudioFile: alt,
+      altFormat: alt == null ? null : (json['altFormat'] as String? ?? 'wav'),
+      altBytes: alt == null ? 0 : ((json['altBytes'] as num?)?.toInt() ?? 0),
     );
   }
 }

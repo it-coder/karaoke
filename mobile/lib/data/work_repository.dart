@@ -64,6 +64,25 @@ class WorkRepository {
     return '${dir.path}/${work.audioFile}';
   }
 
+  /// 副音轨的同步路径；没有副音轨或根目录未确定时返回 null。
+  String? resolvedAltPath(Work work) {
+    final alt = work.altAudioFile;
+    if (alt == null || alt.isEmpty) return null;
+    final root = _cachedRoot ?? _rootOverride;
+    if (root == null) return null;
+    return '${root.path}/$alt';
+  }
+
+  /// 副音轨的绝对路径。没有副音轨时抛异常——调用方必须先看 [Work.hasAlt]。
+  Future<String> altAudioPathOf(Work work) async {
+    final alt = work.altAudioFile;
+    if (alt == null || alt.isEmpty) {
+      throw StateError('这条作品没有副音轨');
+    }
+    final dir = await directory;
+    return '${dir.path}/$alt';
+  }
+
   /// 读取全部作品，按时间倒序。索引损坏或缺失时返回空列表而不是抛异常——
   /// 打不开作品列表比丢一条记录更糟。
   Future<List<Work>> loadAll() async {
@@ -86,10 +105,15 @@ class WorkRepository {
     final works = <Work>[];
     for (final item in raw) {
       if (item is! Map) continue;
-      final work = Work.fromJson(item.cast<String, Object?>());
+      var work = Work.fromJson(item.cast<String, Object?>());
       if (work == null) continue;
       // 文件被外部删掉了就不列出来，免得点开报错。
       if (!await File('${dir.path}/${work.audioFile}').exists()) continue;
+      // 副音轨没了就降级成单音轨：留着"可切换"的假象比直接少一条更糟。
+      final alt = work.altAudioFile;
+      if (alt != null && !await File('${dir.path}/$alt').exists()) {
+        work = work.withoutAlt();
+      }
       works.add(work);
     }
     works.sort((a, b) => b.createdAt.compareTo(a.createdAt));
@@ -111,6 +135,10 @@ class WorkRepository {
   /// 用**复制**而不是移动：源文件在 `cacheDir` 里由演唱页管理（重唱、退出都会
   /// 删），挪走之后演唱页的清理逻辑会指向一个不存在的路径，回放也会失败。
   /// 一首 3 分钟的成品约 2MB，复制耗时在几十毫秒量级。
+  ///
+  /// [altSourcePath] 是第二条音轨（混音成品之外的现场原声）。两条挂在同一条
+  /// 记录上，回放时切换，列表里仍然只有一行。副音轨复制失败**不致命**：只存
+  /// 主音轨、索引不写 alt 字段，用户至少还有一条能听，而不是整次保存失败。
   Future<Work> save({
     required String sourcePath,
     required String songTitle,
@@ -119,6 +147,8 @@ class WorkRepository {
     required int sungLines,
     required int durationMs,
     required String format,
+    String? altSourcePath,
+    String? altFormat,
   }) {
     return _serialized(() async {
       final source = File(sourcePath);
@@ -131,6 +161,26 @@ class WorkRepository {
       final target = File('${dir.path}/$id.$ext');
 
       await source.copy(target.path);
+
+      File? altTarget;
+      String? altExt;
+      if (altSourcePath != null && altSourcePath.isNotEmpty) {
+        final altSource = File(altSourcePath);
+        if (await altSource.exists()) {
+          altExt = altFormat == 'm4a' ? 'm4a' : 'wav';
+          // 加 `-live` 后缀：主副同扩展名时不能都用 `<id>.<ext>`，否则第二次
+          // 复制会覆盖第一次，最后只剩一条却写着两条。
+          final candidate = File('${dir.path}/$id-live.$altExt');
+          try {
+            await altSource.copy(candidate.path);
+            altTarget = candidate;
+          } catch (_) {
+            // 副音轨复制失败：降级成单音轨，不打断保存。
+            altExt = null;
+          }
+        }
+      }
+
       final work = Work(
         id: id,
         songTitle: songTitle,
@@ -143,6 +193,9 @@ class WorkRepository {
         audioFile: '$id.$ext',
         format: ext,
         bytes: await target.length(),
+        altAudioFile: altTarget == null ? null : '$id-live.$altExt',
+        altFormat: altExt,
+        altBytes: altTarget == null ? 0 : await altTarget.length(),
       );
 
       try {
@@ -153,6 +206,9 @@ class WorkRepository {
         // 索引没写成功，刚复制的音频就是孤儿：删掉再抛，避免目录里堆无主文件。
         try {
           await target.delete();
+        } catch (_) {}
+        try {
+          await altTarget?.delete();
         } catch (_) {}
         rethrow;
       }
@@ -170,11 +226,18 @@ class WorkRepository {
       final existing = await _readIndexRaw(dir);
       existing.removeWhere((item) => item['id'] == work.id);
       await _writeIndex(dir, existing);
-      try {
-        final file = File('${dir.path}/${work.audioFile}');
-        if (await file.exists()) await file.delete();
-      } catch (_) {
-        // 文件被播放器占着或已删，忽略：索引里已经没有了，不会再显示。
+      final files = <String>[
+        work.audioFile,
+        if (work.altAudioFile != null && work.altAudioFile!.isNotEmpty)
+          work.altAudioFile!,
+      ];
+      for (final name in files) {
+        try {
+          final file = File('${dir.path}/$name');
+          if (await file.exists()) await file.delete();
+        } catch (_) {
+          // 文件被播放器占着或已删，忽略：索引里已经没有了，不会再显示。
+        }
       }
     });
   }
