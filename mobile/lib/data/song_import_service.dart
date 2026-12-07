@@ -1,9 +1,13 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:karaoke_mobile/core/bridge.dart';
+import 'package:karaoke_mobile/data/imported_index.dart';
+import 'package:karaoke_mobile/data/safe_name.dart';
 import 'package:karaoke_mobile/data/webdav_client.dart';
 import 'package:path_provider/path_provider.dart';
+
+// 曲库与导入共用同一套文件名规则；旧调用方（含测试）从本文件 import 即可。
+export 'safe_name.dart';
 
 /// 下载能力的最小接口，便于在单测里替换掉真实网络。
 abstract class WebDavDownloader {
@@ -139,7 +143,7 @@ class SongImportService {
 
     // 手工 push / 直接放进目录的包，文件名与远端一致，靠这一条命中。
     final result = <String>{...localFiles};
-    final index = _readIndex(root);
+    final index = ImportedIndex(root).read();
     index.forEach((remoteName, songId) {
       final expected = '${safeFileName(songId)}.kpkg';
       if (localFiles.contains(expected)) result.add(remoteName);
@@ -217,7 +221,7 @@ class SongImportService {
     }
 
     // 记下「远端名 → song_id」，下次进导入页才能标出"已在本地"。
-    _writeIndexEntry(root, entry.name, info.songId);
+    ImportedIndex(root).put(entry.name, info.songId);
 
     return ImportOutcome(
       info: info,
@@ -226,43 +230,6 @@ class SongImportService {
       targetPath: target.path,
       elapsed: DateTime.now().difference(started),
     );
-  }
-
-  static const _indexFileName = '.imported.json';
-
-  File _indexFile(Directory root) => File('${root.path}/$_indexFileName');
-
-  /// 读「远端名 → song_id」。损坏或缺失时返回空表——这只是体验优化，
-  /// 绝不能因为索引读不出来就让导入失败。
-  Map<String, String> _readIndex(Directory root) {
-    final file = _indexFile(root);
-    if (!file.existsSync()) return {};
-    try {
-      final decoded = jsonDecode(file.readAsStringSync());
-      if (decoded is! Map) return {};
-      final items = decoded['items'];
-      if (items is! Map) return {};
-      return {
-        for (final entry in items.entries)
-          if (entry.key is String && entry.value is String)
-            entry.key as String: entry.value as String,
-      };
-    } catch (_) {
-      return {};
-    }
-  }
-
-  void _writeIndexEntry(Directory root, String remoteName, String songId) {
-    final items = _readIndex(root);
-    items[remoteName] = songId;
-    try {
-      _indexFile(root).writeAsStringSync(
-        jsonEncode({'version': 1, 'items': items}),
-        flush: true,
-      );
-    } on FileSystemException {
-      // 索引写不进去不影响本次导入，最多下次多下一次。
-    }
   }
 
   /// 清理上次异常退出残留的 `.part`。
@@ -310,15 +277,6 @@ class SongImportService {
       // 删除失败不影响主流程，`.part` 下次 clean 时会被清掉。
     }
   }
-}
-
-/// song_id 可能含 `/`、`:` 等在 Android 文件系统里非法或危险，也可能很长。
-String safeFileName(String songId) {
-  final replaced = songId.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_');
-  final collapsed = replaced.replaceAll(RegExp(r'\s+'), '_').trim();
-  final trimmed = collapsed.replaceAll(RegExp(r'^_+|_+$'), '');
-  final base = trimmed.isEmpty ? 'song' : trimmed;
-  return base.length > 80 ? base.substring(0, 80) : base;
 }
 
 /// 默认探测：交给 Rust 核心解析，与本地曲库走完全相同的路径

@@ -64,7 +64,7 @@ class KaraokeCore extends BaseEntrypoint<KaraokeCoreApi, KaraokeCoreApiImpl, Kar
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 709737203;
+  int get rustContentHash => 1845517248;
 
   static const kDefaultExternalLibraryLoaderConfig = ExternalLibraryLoaderConfig(
     stem: 'karaoke_core',
@@ -76,6 +76,8 @@ class KaraokeCore extends BaseEntrypoint<KaraokeCoreApi, KaraokeCoreApiImpl, Kar
 
 abstract class KaraokeCoreApi extends BaseApi {
   Future<void> crateApiExtractAccompaniment({required KpkgSession session, required String outPath});
+
+  Future<void> crateApiExtractCover({required KpkgSession session, required String outPath});
 
   Future<void> crateApiExtractVocal({required KpkgSession session, required String outPath});
 
@@ -128,7 +130,7 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
       );
 
   @override
-  Future<void> crateApiExtractVocal({required KpkgSession session, required String outPath}) {
+  Future<void> crateApiExtractCover({required KpkgSession session, required String outPath}) {
     return handler.executeNormal(NormalTask(
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
@@ -136,6 +138,31 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
             session, serializer);
         sse_encode_String(outPath, serializer);
         pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 2, port: port_);
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_unit,
+        decodeErrorData: sse_decode_karaoke_error,
+      ),
+      constMeta: kCrateApiExtractCoverConstMeta,
+      argValues: [session, outPath],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiExtractCoverConstMeta => const TaskConstMeta(
+        debugName: "extract_cover",
+        argNames: ["session", "outPath"],
+      );
+
+  @override
+  Future<void> crateApiExtractVocal({required KpkgSession session, required String outPath}) {
+    return handler.executeNormal(NormalTask(
+      callFfi: (port_) {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerKpkgSession(
+            session, serializer);
+        sse_encode_String(outPath, serializer);
+        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_unit,
@@ -159,7 +186,7 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerKpkgSession(
             session, serializer);
-        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 3, port: port_);
+        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_kpkg_info,
@@ -182,7 +209,7 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
       callFfi: (port_) {
         final serializer = SseSerializer(generalizedFrbRustBinding);
         sse_encode_String(path, serializer);
-        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4, port: port_);
+        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData:
@@ -208,7 +235,7 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerKpkgSession(
             session, serializer);
         sse_encode_i_64(positionMs, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 5)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_render_state,
@@ -233,7 +260,7 @@ class KaraokeCoreApiImpl extends KaraokeCoreApiImplPlatform implements KaraokeCo
         sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerKpkgSession(
             session, serializer);
         sse_encode_list_user_pitch_sample(samples, serializer);
-        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6, port: port_);
+        pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7, port: port_);
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_list_phrase_score,

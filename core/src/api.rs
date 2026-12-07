@@ -418,6 +418,18 @@ pub async fn extract_vocal(
     Ok(())
 }
 
+/// 将包内封面提取到目标路径。
+///
+/// 封面是可选项：没有时返回 `KaraokeError::kpkg`，调用方按「无封面」处理，
+/// 不该因此把整首歌标成坏包。
+pub async fn extract_cover(
+    session: &KpkgSession,
+    out_path: String,
+) -> Result<(), KaraokeError> {
+    kpkg::extract_cover(&session.info, Path::new(&out_path))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

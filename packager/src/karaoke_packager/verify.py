@@ -38,6 +38,70 @@ ALIGN_ERROR_SHARE = 0.40
 ALIGN_ERROR_MEDIAN_MS = 150.0
 ALIGN_WARN_SHARE = 0.45
 ALIGN_WARN_MEDIAN_MS = 100.0
+#: 封面应该是方的。视频标题帧是 16:9，缩完仍是 640×360——这是「打包器选错图」
+#: 最可靠的机器可判特征（ADR-016 的事故就是这么被发现的）。给 10% 余量容忍
+#: 轻微非方图的正常封面。
+COVER_SQUARE_TOLERANCE = 0.10
+#: 包内封面超过这个边长说明没走 `downscale_cover`（历史包或 `--cover` 转码失败兜底）。
+COVER_MAX_EXPECTED = 640
+
+
+def _image_size(data: bytes) -> tuple[int, int] | None:
+    """读 JPEG/PNG 的宽高，不引 Pillow。
+
+    打包器只用 ffmpeg，自检里为了读两个整数装一个图像库不值当；
+    JPEG 扫到 SOF 段、PNG 读 IHDR 就够。认不出来返回 None（webp 等交给端侧）。
+    """
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return (
+            int.from_bytes(data[16:20], "big"),
+            int.from_bytes(data[20:24], "big"),
+        )
+    if data[:2] != b"\xff\xd8":
+        return None
+    index = 2
+    while index + 9 < len(data):
+        if data[index] != 0xFF:
+            return None
+        marker = data[index + 1]
+        # SOF0/1/2/3、5/6/7、9/10/11、13/14/15 都带宽高；C4/C8/CC 是 DHT/JPG/DAC。
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height = int.from_bytes(data[index + 5 : index + 7], "big")
+            width = int.from_bytes(data[index + 7 : index + 9], "big")
+            return (width, height) if width and height else None
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            index += 2
+            continue
+        segment = int.from_bytes(data[index + 2 : index + 4], "big")
+        if segment < 2:
+            return None
+        index += 2 + segment
+    return None
+
+
+def _check_cover(
+    archive: zipfile.ZipFile, name: str, report: VerifyReport
+) -> None:
+    """封面「是不是专辑图」在打包期能判一部分，这里判最硬的那条：形状。"""
+    try:
+        data = archive.read(name)
+    except KeyError:
+        return
+    size = _image_size(data)
+    if size is None:
+        report.info["cover_size"] = f"无法识别（{len(data)} B）"
+        return
+    width, height = size
+    report.info["cover_size"] = f"{width}x{height}"
+    report.info["cover_bytes"] = len(data)
+    if height and abs(width / height - 1.0) > COVER_SQUARE_TOLERANCE:
+        report.add_warning(
+            f"封面 {width}×{height} 不是方图，多半是视频标题帧而不是专辑图（ADR-016）"
+        )
+    if max(width, height) > COVER_MAX_EXPECTED:
+        report.add_warning(
+            f"封面 {width}×{height} 超过 {COVER_MAX_EXPECTED}px，没有走缩图（历史包或转码兜底）"
+        )
 
 
 @dataclass
@@ -273,6 +337,9 @@ def verify_kpkg(path: Path, *, check_audio: bool = True) -> VerifyReport:
                 report.add_warning("无 pitch.json，端侧只能做节奏评分")
             if not files.get("score"):
                 report.add_warning("无 score.json，端侧拿不到逐帧音高/能量与发声段（后续评分要用）")
+            cover_name = files.get("cover")
+            if cover_name and cover_name in names:
+                _check_cover(archive, cover_name, report)
             duration_ms = int(manifest.get("duration_ms") or 0)
             report.info["song_id"] = manifest.get("song_id")
             report.info["title"] = manifest.get("title")

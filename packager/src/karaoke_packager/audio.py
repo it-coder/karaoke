@@ -162,3 +162,117 @@ def transcode_aac(
         detail = proc.stderr.decode("utf-8", "replace").strip()
         raise AudioToolError(f"ffmpeg 转码失败：{source} → {target}\n{detail}")
 
+
+
+# ---- 封面 ----------------------------------------------------------------
+
+#: 封面入库前的边长上限。列表缩略图只有 44px，640 已经够任何界面用；
+#: 真实专辑图常见 500~1500px，而 karaoke-gen 的视频帧是 3840×2160。
+COVER_MAX_SIZE = 640
+
+
+def _cover_scale(max_size: int) -> str:
+    """等比缩到不超过 [max_size] 的滤镜表达式。
+
+    必须显式取 `min(max_size, 原尺寸)`：`scale=640:640` 对 300×300 的源图
+    会**放大**到 640，白白多占几十 KB，图还更糊。
+    """
+    return (
+        f"scale=w='min({max_size},iw)':h='min({max_size},ih)'"
+        ":force_original_aspect_ratio=decrease"
+    )
+
+
+def has_embedded_cover(path: Path) -> bool:
+    """音频里是否带内嵌封面（ID3 APIC / FLAC PICTURE / MP4 covr）。
+
+    只探测不解码：调用方要在一堆音频里挑一个带封面的，先问比先抽便宜得多。
+    探测失败（文件损坏、ffprobe 不认识）一律当"没有"，不该让探测中断打包。
+    """
+    cmd = [
+        _binary("ffprobe"),
+        "-v",
+        "error",
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "stream_disposition=attached_pic",
+        "-of",
+        "json",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return False
+    try:
+        streams = json.loads(proc.stdout).get("streams") or []
+    except (ValueError, AttributeError):
+        return False
+    return any(
+        (stream.get("disposition") or {}).get("attached_pic") == 1
+        for stream in streams
+    )
+
+
+def extract_embedded_cover(
+    path: Path, target: Path, max_size: int = COVER_MAX_SIZE
+) -> bool:
+    """把音频内嵌封面抽成 JPEG 并缩到 [max_size]。
+
+    返回是否成功。封面是可选件：抽不出来就返回 False，调用方继续走
+    "没有封面"的分支，不能因此让整首歌打包失败。
+    """
+    if not has_embedded_cover(path):
+        return False
+    cmd = [
+        _binary("ffmpeg"),
+        "-v",
+        "error",
+        "-y",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-vf",
+        _cover_scale(max_size),
+        "-q:v",
+        "3",
+        str(target),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        return False
+    return True
+
+
+def downscale_cover(
+    source: Path, target: Path, max_size: int = COVER_MAX_SIZE
+) -> bool:
+    """把一张图片转成 [max_size] 以内的 JPEG。
+
+    封面来源不受控（用户 `--cover` 可能给 4K PNG），统一转码有两个理由：
+    列表缩略图只有 44px，4K 原图进包白占 100~250KB；PNG 封面动辄 1MB。
+    """
+    cmd = [
+        _binary("ffmpeg"),
+        "-v",
+        "error",
+        "-y",
+        "-nostdin",
+        "-i",
+        str(source),
+        "-frames:v",
+        "1",
+        "-vf",
+        _cover_scale(max_size),
+        "-q:v",
+        "3",
+        str(target),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        return False
+    return True

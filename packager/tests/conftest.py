@@ -87,8 +87,12 @@ def make_track(root: Path, *, with_backing: bool = False, with_original: bool = 
 
     (lyrics / "Test Artist - Test Song (Karaoke).lrc").write_text(LRC_TEXT, encoding="utf-8")
 
+    # karaoke-gen 会同时产出视频标题帧与（可选的）封面图。标题帧是 4K 黑底
+    # 字幕卡，不该当封面（见 probe.VIDEO_FRAME_HINTS），所以两个都放。
     ffmpeg("-f", "lavfi", "-i", "color=c=0x223344:s=64x64:d=1", "-frames:v", "1",
            str(track / "title.jpg"))
+    ffmpeg("-f", "lavfi", "-i", "color=c=0xcc8844:s=96x96:d=1", "-frames:v", "1",
+           str(track / "cover.jpg"))
 
     return track
 
@@ -239,4 +243,44 @@ def track_dir_upstream(tmp_path_factory) -> Path:
     ffmpeg("-f", "lavfi", "-i", "color=c=0x112233:s=64x64:d=1", "-frames:v", "1",
            str(track / f"{base} (End).jpg"))
 
+    return track
+
+
+@pytest.fixture(scope="session")
+def track_dir_embedded_cover(tmp_path_factory) -> Path:
+    """目录里只有视频标题帧，真封面藏在 `(Original).mp3` 的内嵌 APIC 里。
+
+    复刻真实事故：`泡沫` 的 `(Title).jpg` 是 4K 黑底字幕卡，渲染时字体缺字，
+    两个字全是方框；而 `泡沫.flac` 里嵌着 500×500 的正版专辑图。打包器当时
+    只看目录里的图片，于是把方框图打进了包。
+    """
+    root = tmp_path_factory.mktemp("fixture_embedded_cover")
+    track = root / "Test Artist - Test Song"
+    stems = track / "stems"
+    stems.mkdir(parents=True)
+
+    vocals_wav = root / "vocals.wav"
+    write_tone_wav(vocals_wav, VOCAL_NOTES, DURATION_S)
+    to_flac(vocals_wav, stems / "lead_vocals.flac")
+
+    instrumental_wav = root / "instrumental.wav"
+    write_tone_wav(instrumental_wav, [(220.0, 0.0, DURATION_S)], DURATION_S)
+    to_flac(instrumental_wav, stems / "instrumental_clean.flac")
+
+    (track / "Test Artist - Test Song (Karaoke).lrc").write_text(
+        LRC_TEXT, encoding="utf-8"
+    )
+
+    # 视频标题帧：不该被当封面。
+    ffmpeg("-f", "lavfi", "-i", "color=c=0x223344:s=64x64:d=1", "-frames:v", "1",
+           str(track / "Test Artist - Test Song (Title).jpg"))
+
+    # (Original).mp3 内嵌 300×300 封面（ID3v2 APIC）。
+    ffmpeg(
+        "-f", "lavfi", "-i", f"sine=frequency=440:duration={DURATION_S}",
+        "-f", "lavfi", "-i", "color=c=0xcc3355:s=300x300:d=1",
+        "-map", "0:a", "-map", "1:v", "-frames:v", "1",
+        "-c:a", "libmp3lame", "-c:v", "mjpeg", "-id3v2_version", "3",
+        str(track / "Test Artist - Test Song (Original).mp3"),
+    )
     return track

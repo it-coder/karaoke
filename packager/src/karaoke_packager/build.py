@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from .align import align_timeline
-from .audio import probe_audio_format, transcode_aac
+from .audio import (
+    downscale_cover,
+    extract_embedded_cover,
+    probe_audio_format,
+    transcode_aac,
+)
 from .pitch import PitchExtraction, extract_notes
 from .probe import TrackInputs
 from .score import build_reference
@@ -42,8 +47,30 @@ class BuildResult:
     vocal_stats: dict[str, Any] = field(default_factory=dict)
     score_stats: dict[str, Any] = field(default_factory=dict)
     align_stats: dict[str, Any] = field(default_factory=dict)
+    cover_stats: dict[str, Any] = field(default_factory=dict)
     size_bytes: int = 0
     warnings: list[str] = field(default_factory=list)
+
+
+def _prepare_cover(inputs: TrackInputs, workdir: Path) -> Path | None:
+    """把封面准备成入库用的 640px JPEG，返回临时文件路径。
+
+    来源优先级与 probe 一致：显式/命名封面图 → 音频内嵌封面。
+    统一转码的理由见 [audio.downscale_cover]：4K 视频帧或 PNG 原图进包
+    白占体积，而列表缩略图只有 44px。
+    """
+    target = workdir / "cover.jpg"
+    if inputs.cover is not None:
+        if downscale_cover(inputs.cover, target):
+            return target
+        # 转码失败就原样塞进去：宁可图大一点，也别让这首歌没封面。
+        fallback = workdir / f"cover{inputs.cover.suffix.lower()}"
+        shutil.copyfile(inputs.cover, fallback)
+        return fallback
+    if inputs.cover_audio is not None:
+        if extract_embedded_cover(inputs.cover_audio, target):
+            return target
+    return None
 
 
 def _slug(text: str) -> str:
@@ -160,12 +187,12 @@ def build_kpkg(
     # 采样率跟随伴奏：两条轨一致，端侧切轨时解码器无需重配。
     vocal_name: str | None = None
     vocal_stats: dict[str, Any] = {"enabled": False}
-    tmpdir: str | None = None
+    # 封面也要落临时文件（转码 + 缩放），所以无条件建 tmpdir。
+    tmpdir: str | None = tempfile.mkdtemp(prefix="kpkg-build-")
     vocal_source: Path | None = None
     try:
         if with_vocal and inputs.vocal_guide_kind != "none":
             target_rate = probe_audio_format(inputs.instrumental).sample_rate
-            tmpdir = tempfile.mkdtemp(prefix="kpkg-vocal-")
             mixed = inputs.vocal_guide_kind == "mixed"
             source = inputs.instrumental if mixed else inputs.vocal_guide
             if source is None:
@@ -191,9 +218,14 @@ def build_kpkg(
 
         audio_suffix = inputs.instrumental.suffix.lower()
         audio_name = f"instrumental{audio_suffix}"
-        cover_name: str | None = None
-        if inputs.cover is not None:
-            cover_name = f"cover{inputs.cover.suffix.lower()}"
+        cover_source = _prepare_cover(inputs, Path(tmpdir))
+        cover_name: str | None = cover_source.name if cover_source else None
+        cover_stats = {
+            "enabled": cover_source is not None,
+            "source": str(inputs.cover or inputs.cover_audio or ""),
+            "from_embedded": inputs.cover is None and inputs.cover_audio is not None,
+            "bytes": cover_source.stat().st_size if cover_source else 0,
+        }
 
         manifest: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -231,8 +263,8 @@ def build_kpkg(
             archive.write(inputs.instrumental, audio_name, compress_type=zipfile.ZIP_STORED)
             if vocal_source is not None and vocal_name is not None:
                 archive.write(vocal_source, vocal_name, compress_type=zipfile.ZIP_STORED)
-            if cover_name and inputs.cover is not None:
-                archive.write(inputs.cover, cover_name, compress_type=zipfile.ZIP_STORED)
+            if cover_name and cover_source is not None:
+                archive.write(cover_source, cover_name, compress_type=zipfile.ZIP_STORED)
     finally:
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -245,6 +277,7 @@ def build_kpkg(
         vocal_stats=vocal_stats,
         score_stats=score_stats,
         align_stats=align_stats,
+        cover_stats=cover_stats,
         size_bytes=output.stat().st_size,
         warnings=warnings,
     )

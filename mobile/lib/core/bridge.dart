@@ -88,6 +88,23 @@ class KaraokeBridge {
     }
   }
 
+  /// 提取封面。包内没有封面、或封面条目损坏时返回 false。
+  ///
+  /// 封面是可选件：读不出来只影响列表缩略图，**不该**让这首歌变成坏包，
+  /// 所以这里不抛异常（与 [extractAccompaniment] 的处理不同）。
+  Future<bool> extractCover(int handle, String outPath) async {
+    final session = _sessions[handle];
+    if (session == null) return false;
+    final files = (info(handle)['manifest'] as Map<String, dynamic>?)?['files'] as Map<String, dynamic>?;
+    if ((files?['cover'] as String?)?.isNotEmpty != true) return false;
+    try {
+      await frb.extractCover(session: session, outPath: outPath);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<List<PhraseScore>> score(int handle, List<UserPitchSample> samples) async {
     final session = _sessions[handle];
     if (session == null) return const <PhraseScore>[];

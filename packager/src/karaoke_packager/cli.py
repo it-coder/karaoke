@@ -194,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
                 "vocal": result.vocal_stats,
                 "score": result.score_stats,
                 "align": result.align_stats,
+                "cover": result.cover_stats,
                 "size_bytes": result.size_bytes,
                 "warnings": result.warnings,
                 "verify": None
@@ -252,6 +253,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"    剔除装饰行 {len(dropped)} 行：{' / '.join(dropped)}")
             else:
                 print(f"  词轴对齐：未执行（{align_stats.get('reason', '已关闭')}）")
+            cover_stats = result.cover_stats
+            if cover_stats.get("enabled"):
+                # 标明图是哪来的：内嵌抽的和目录里拿的，出问题时排查方向完全不同。
+                origin = "音频内嵌" if cover_stats.get("from_embedded") else "目录图片"
+                print(
+                    "  封面：{origin} · {size:.0f} KB · {source}".format(
+                        origin=origin,
+                        size=cover_stats.get("bytes", 0) / 1024,
+                        source=Path(str(cover_stats.get("source") or "")).name,
+                    )
+                )
+            else:
+                print("  封面：未找到")
             if result.vocal_stats.get("enabled"):
                 print(
                     "  原唱轨：{kind} · {sample_rate}Hz · {bitrate} · {size:.1f} MB".format(

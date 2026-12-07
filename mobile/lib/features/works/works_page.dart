@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:karaoke_mobile/core/format.dart';
 import 'package:karaoke_mobile/data/work.dart';
 import 'package:karaoke_mobile/data/work_repository.dart';
 import 'package:karaoke_mobile/features/sing/review_sheet.dart';
@@ -322,22 +323,6 @@ String workSubtitle(Work work) {
     formatDate(work.createdAt),
   ];
   return parts.join(' · ');
-}
-
-/// `192000` → `3:12`。
-String formatDuration(int ms) {
-  final total = (ms / 1000).floor().clamp(0, 359999);
-  final minutes = total ~/ 60;
-  final seconds = total % 60;
-  return '$minutes:${seconds.toString().padLeft(2, '0')}';
-}
-
-/// 字节数 → `1.4 MB` / `860 KB`。作品列表只用来看"占了多少"，不需要更细。
-String formatBytes(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  final kb = bytes / 1024;
-  if (kb < 1024) return '${kb.toStringAsFixed(0)} KB';
-  return '${(kb / 1024).toStringAsFixed(1)} MB';
 }
 
 /// `12-04 10:20`。不显示年份：作品都是近期录的，年份挤占宽度。

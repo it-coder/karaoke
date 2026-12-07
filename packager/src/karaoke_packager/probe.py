@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .audio import probe_duration_ms
+from .audio import has_embedded_cover, probe_duration_ms
 from .lrc import ParsedLyrics, parse_lrc_file
 
 AUDIO_EXTS = {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".aac", ".opus", ".aiff", ".aif"}
@@ -37,6 +37,9 @@ class TrackInputs:
     cover: Path | None
     duration_ms: int
     lyrics: ParsedLyrics
+    #: 带内嵌封面的音频源。`cover` 为空时由它兜底（真专辑图通常在
+    #: `(Original)` 里，而不是目录里那张视频标题帧）。
+    cover_audio: Path | None = None
     #: 原唱（导唱）轨源文件。上游 `(Original)` 是成品混音，直接用；
     #: 缺失时为 None，由 build 用 `instrumental + vocals` 现场混音兜底。
     vocal_guide: Path | None = None
@@ -56,6 +59,7 @@ class TrackInputs:
             "vocal_guide_kind": self.vocal_guide_kind,
             "lrc": str(self.lrc),
             "cover": str(self.cover) if self.cover else None,
+            "cover_audio": str(self.cover_audio) if self.cover_audio else None,
             "duration_ms": self.duration_ms,
             "lyrics_mode": self.lyrics.mode,
             "lines": len(self.lyrics.lines),
@@ -192,20 +196,54 @@ def _score_lrc(path: Path, head: str) -> int:
     return score
 
 
+#: 明确表示"这是封面"的文件名（不含扩展名）。
+COVER_STEMS = {"cover", "folder", "front", "album", "artwork"}
+
+#: karaoke-gen 产出的视频帧。它们是 4K 16:9 的黑底字幕卡，不是专辑封面：
+#: 列表缩略图是 1:1，裁进去会把歌名切掉；更糟的是这类帧由视频渲染器用字幕
+#: 字体画字，字体缺字时整张就是方框（真实事故：「泡沫」的 Title 帧两个字
+#: 全是 tofu，端侧原样显示成两张"错误图"）。所以一律不当封面。
+VIDEO_FRAME_HINTS = ("title", "end", "final", "karaoke", "preview", "intro")
+
+#: 可能内嵌封面的音频后缀。伴奏 stem 是从原曲切出来的，通常不带；
+#: `(Original)` 与原始 mp3/flac 才带。
+COVER_AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aiff", ".aif"}
+
+
 def _score_cover(path: Path) -> int:
-    name = path.stem.lower()
-    score = 0
-    if name in {"title", "cover", "folder", "front"}:
-        score += 10
-    if "title" in name:
-        score += 6
-    if "end" in name:
-        score -= 5
-    if "background" in name:
-        score -= 3
+    """给图片候选打分。`<=0` 表示不该当封面。"""
+    stem = path.stem.lower()
+    if any(hint in stem for hint in VIDEO_FRAME_HINTS):
+        return -10
+    if stem in COVER_STEMS:
+        score = 10
+    elif "cover" in stem or "album" in stem or "artwork" in stem:
+        score = 4
+    else:
+        # 目录里随手放的照片不该被当成封面：宁可没有图，也不要放错图。
+        return -1
     if path.suffix.lower() in {".jpg", ".jpeg"}:
         score += 2
     return score
+
+
+def _find_cover_audio(files: list[Path]) -> Path | None:
+    """找一个带内嵌封面的音频文件。
+
+    优先 `(Original)`——它是上游成品混音，元数据（含封面）最完整；其次是
+    其它音频按体积降序（伴奏 stem 体积小且通常没有封面，排在最后自然跳过）。
+    """
+    candidates = [path for path in files if path.suffix.lower() in COVER_AUDIO_EXTS]
+    candidates.sort(
+        key=lambda path: (0 if "original" in path.stem.lower() else 1, -path.stat().st_size)
+    )
+    for path in candidates:
+        try:
+            if has_embedded_cover(path):
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def _read_meta(root: Path) -> dict:
@@ -398,7 +436,10 @@ def probe(
             )
 
     # ---- 封面 -------------------------------------------------------------
+    # 优先级：显式 --cover → 目录里明确命名的封面图 → 音频内嵌封面 → 无。
+    # 视频标题帧不参与（见 VIDEO_FRAME_HINTS）。
     chosen_cover: Path | None = None
+    chosen_cover_audio: Path | None = None
     if cover is not None:
         chosen_cover = Path(cover).expanduser()
         if not chosen_cover.is_file():
@@ -410,6 +451,8 @@ def probe(
         covers = [(path, score) for path, score in covers if score > 0]
         if covers:
             chosen_cover = max(covers, key=lambda item: item[1])[0]
+        else:
+            chosen_cover_audio = _find_cover_audio(files)
 
     # ---- 元数据 -----------------------------------------------------------
     # 优先级：CLI > metadata.json > 歌词文件名 > 目录名。
@@ -457,6 +500,7 @@ def probe(
         vocals=chosen_vocals,
         lrc=chosen_lrc,
         cover=chosen_cover,
+        cover_audio=chosen_cover_audio,
         duration_ms=duration_ms,
         lyrics=lyrics,
         vocal_guide=chosen_vocal_guide,

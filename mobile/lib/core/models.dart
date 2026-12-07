@@ -5,13 +5,34 @@ class SongInfo {
   final int durationMs;
   final String filePath;
 
+  /// 包文件大小（字节）。删除确认、曲库占用统计都要用，扫目录时顺手取。
+  final int bytes;
+
+  /// 已解出的封面文件绝对路径；包里没有封面或解压失败时为 null。
+  ///
+  /// 存的是曲库目录下 `covers/` 里的副本，不是包内路径——`Image.file`
+  /// 读不了 ZIP 内部条目。
+  final String? coverPath;
+
   const SongInfo({
     required this.songId,
     required this.title,
     this.artist,
     required this.durationMs,
     required this.filePath,
+    this.bytes = 0,
+    this.coverPath,
   });
+
+  SongInfo copyWith({int? bytes, String? coverPath}) => SongInfo(
+        songId: songId,
+        title: title,
+        artist: artist,
+        durationMs: durationMs,
+        filePath: filePath,
+        bytes: bytes ?? this.bytes,
+        coverPath: coverPath ?? this.coverPath,
+      );
 
   factory SongInfo.fromInfoJson(Map<String, dynamic> json, String filePath) {
     final manifest = json['manifest'] as Map<String, dynamic>;

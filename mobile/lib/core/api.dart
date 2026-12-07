@@ -43,6 +43,13 @@ Future<void> extractAccompaniment({required KpkgSession session, required String
 Future<void> extractVocal({required KpkgSession session, required String outPath}) =>
     KaraokeCore.instance.api.crateApiExtractVocal(session: session, outPath: outPath);
 
+/// 将包内封面提取到目标路径。
+///
+/// 封面是可选项：没有时返回 `KaraokeError::kpkg`，调用方按「无封面」处理，
+/// 不该因此把整首歌标成坏包。
+Future<void> extractCover({required KpkgSession session, required String outPath}) =>
+    KaraokeCore.instance.api.crateApiExtractCover(session: session, outPath: outPath);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<KpkgSession>>
 abstract class KpkgSession implements RustOpaqueInterface {}
 

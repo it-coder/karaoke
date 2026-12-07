@@ -19,7 +19,7 @@ crate 名 `karaoke-core`，库名 `karaoke_core`，产出 `rlib` / `cdylib` / `s
 cd core
 cargo build                 # 开发构建
 cargo build --release       # 发布构建
-cargo test                  # 单元测试（23 项）
+cargo test                  # 单元测试（25 项）
 ```
 
 ### 3. Android 动态库（推荐走项目根脚本）
@@ -87,6 +87,7 @@ flutter_rust_bridge_codegen generate
 | `score(&KpkgSession, samples) -> Vec<PhraseScore>` | async | 逐行评分，输入用户音高采样序列 |
 | `extract_accompaniment(&KpkgSession, out_path)` | async | 提取伴奏到目标路径供原生播放器读取 |
 | `extract_vocal(&KpkgSession, out_path)` | async | 提取原唱轨；无原唱轨时返回错误，调用方应先看 `manifest.files.vocal` |
+| `extract_cover(&KpkgSession, out_path)` | async | 提取封面；封面是可选项，缺失时返回错误，调用方按「无封面」处理即可 |
 
 **关键约定**：opaque 会话必须用借用 `&KpkgSession`，不能写 `Arc<KpkgSession>`。后者会被 frb 生成为 `Auto_Owned` 编码，每次调用都消费掉 Dart 侧句柄，第二次调用即抛 `DroppableDisposedException`。返回类型同理必须是 `KpkgSession` 而非 `Arc<KpkgSession>`。只传路径与结构化类型，不传 JSON 字符串、不传 PCM 流。
 
@@ -116,7 +117,7 @@ cargo run --release --example bench_hot -- ../dist/tuichu-004-autalign.kpkg
 
 ### 5. 验收基线
 
-- `cargo test`：23 项通过
+- `cargo test`：25 项通过
 - 端侧 `inspect_kpkg` 对真实产物（`夏婉安 - 退出`）通过，`render@500ms` 命中倒数行
 - Android 侧 `libkaraoke_core.so` 仅提供 `arm64-v8a`，其余 ABI 已在 Gradle 中排除
 

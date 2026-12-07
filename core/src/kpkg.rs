@@ -9,7 +9,7 @@ pub enum KpkgError {
     Io(std::io::Error),
     Zip(zip::result::ZipError),
     Json(serde_json::Error),
-    Missing(&'static str),
+    Missing(String),
 }
 
 impl std::fmt::Display for KpkgError {
@@ -89,10 +89,10 @@ fn read_info_from_archive(archive: &mut ZipArchive<impl Read + std::io::Seek>) -
         None => None,
     };
 
-    let accompaniment_bytes = entry_size(archive, &manifest.files.accompaniment, "accompaniment")?;
+    let accompaniment_bytes = entry_size(archive, &manifest.files.accompaniment)?;
 
     let vocal_bytes = match &manifest.files.vocal {
-        Some(name) => Some(entry_size(archive, name, "vocal")?),
+        Some(name) => Some(entry_size(archive, name)?),
         None => None,
     };
 
@@ -114,15 +114,16 @@ fn read_info_from_archive(archive: &mut ZipArchive<impl Read + std::io::Seek>) -
 fn entry_size(
     archive: &mut ZipArchive<impl Read + std::io::Seek>,
     name: &str,
-    label: &'static str,
 ) -> Result<usize, KpkgError> {
-    let entry = archive.by_name(name).map_err(|_| KpkgError::Missing(label))?;
+    let entry = archive
+        .by_name(name)
+        .map_err(|_| KpkgError::Missing(name.to_string()))?;
     Ok(entry.size() as usize)
 }
 
 /// 按 manifest 声明提取伴奏到目标路径，供原生播放器读取。
 pub fn extract_accompaniment(info: &KpkgInfo, out_path: &Path) -> Result<(), KpkgError> {
-    extract_entry(info, &info.manifest.files.accompaniment, "accompaniment", out_path)
+    extract_entry(info, &info.manifest.files.accompaniment, out_path)
 }
 
 /// 按 manifest 声明提取原唱轨到目标路径。
@@ -134,22 +135,33 @@ pub fn extract_vocal(info: &KpkgInfo, out_path: &Path) -> Result<(), KpkgError> 
         .files
         .vocal
         .as_deref()
-        .ok_or(KpkgError::Missing("vocal"))?;
-    extract_entry(info, name, "vocal", out_path)
+        .ok_or_else(|| KpkgError::Missing("vocal".to_string()))?;
+    extract_entry(info, name, out_path)
 }
 
-fn extract_entry(
-    info: &KpkgInfo,
-    name: &str,
-    label: &'static str,
-    out_path: &Path,
-) -> Result<(), KpkgError> {
+/// 按 manifest 声明提取封面到目标路径。
+///
+/// 封面是可选项（`docs/design/kpkg-format.md`），缺失时返回 `Missing("cover")`，
+/// 曲库列表退回默认图标而不是整首歌消失。
+pub fn extract_cover(info: &KpkgInfo, out_path: &Path) -> Result<(), KpkgError> {
+    let name = info
+        .manifest
+        .files
+        .cover
+        .as_deref()
+        .ok_or_else(|| KpkgError::Missing("cover".to_string()))?;
+    extract_entry(info, name, out_path)
+}
+
+fn extract_entry(info: &KpkgInfo, name: &str, out_path: &Path) -> Result<(), KpkgError> {
     if info.source_path.is_empty() {
-        return Err(KpkgError::Missing("source_path for in-memory kpkg"));
+        return Err(KpkgError::Missing("source_path for in-memory kpkg".to_string()));
     }
     let file = std::fs::File::open(&info.source_path)?;
     let mut archive = ZipArchive::new(file)?;
-    let mut entry = archive.by_name(name).map_err(|_| KpkgError::Missing(label))?;
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|_| KpkgError::Missing(name.to_string()))?;
     let mut out = std::fs::File::create(out_path)?;
     std::io::copy(&mut entry, &mut out)?;
     Ok(())
@@ -159,7 +171,9 @@ fn read_json<T: serde::de::DeserializeOwned>(
     archive: &mut ZipArchive<impl Read + std::io::Seek>,
     name: &str,
 ) -> Result<T, KpkgError> {
-    let mut entry = archive.by_name(name).map_err(|_| KpkgError::Missing("json entry"))?;
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|_| KpkgError::Missing(name.to_string()))?;
     let mut buf = Vec::new();
     entry.read_to_end(&mut buf)?;
     Ok(serde_json::from_slice(&buf)?)
@@ -188,7 +202,8 @@ mod tests {
                     "vocal": "vocal.m4a",
                     "score": "score.json",
                     "lyrics": "timeline.json",
-                    "pitch": "pitch.json"
+                    "pitch": "pitch.json",
+                    "cover": "cover.jpg"
                 }
             }"#;
             zip.start_file("manifest.json", options).unwrap();
@@ -248,6 +263,9 @@ mod tests {
 
             zip.start_file("vocal.m4a", options).unwrap();
             zip.write_all(b"fake-vocal").unwrap();
+
+            zip.start_file("cover.jpg", options).unwrap();
+            zip.write_all(b"fake-cover").unwrap();
 
             zip.finish().unwrap();
         }
@@ -333,6 +351,48 @@ mod tests {
     }
 
     #[test]
+    fn extract_cover_writes_entry_bytes() {
+        let dir = std::env::temp_dir().join(format!("karaoke-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kpkg_path = dir.join("song.kpkg");
+        std::fs::write(&kpkg_path, sample_kpkg()).unwrap();
+
+        let info = read_info(&kpkg_path).unwrap();
+        assert_eq!(info.manifest.files.cover.as_deref(), Some("cover.jpg"));
+        let cover = dir.join("cover.jpg");
+        extract_cover(&info, &cover).unwrap();
+        assert_eq!(std::fs::read(&cover).unwrap(), b"fake-cover");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extract_cover_without_cover_is_missing() {
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let options = SimpleFileOptions::default();
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(
+                br#"{"schema_version":1,"song_id":"x","title":"x","files":{"accompaniment":"a.flac","lyrics":"t.json"}}"#,
+            )
+            .unwrap();
+            zip.start_file("t.json", options).unwrap();
+            zip.write_all(br#"{"lines":[]}"#).unwrap();
+            zip.start_file("a.flac", options).unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut info = read_info_from_bytes(&buf).unwrap();
+        info.source_path = "/nonexistent.kpkg".to_string();
+        let out = std::env::temp_dir().join("karaoke-no-cover.jpg");
+        assert!(matches!(
+            extract_cover(&info, &out),
+            Err(KpkgError::Missing(ref name)) if name == "cover"
+        ));
+    }
+
+    #[test]
     fn extract_vocal_without_track_is_missing() {
         let mut buf = Vec::new();
         {
@@ -354,7 +414,7 @@ mod tests {
         let out = std::env::temp_dir().join("karaoke-no-vocal.m4a");
         assert!(matches!(
             extract_vocal(&info, &out),
-            Err(KpkgError::Missing("vocal"))
+            Err(KpkgError::Missing(ref name)) if name == "vocal"
         ));
     }
 

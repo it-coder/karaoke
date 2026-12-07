@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### 2026-12-07 · Fixed（封面取错：视频标题帧 → 音频内嵌封面）
+- **封面优先取音频内嵌图（ID3 APIC / FLAC PICTURE / MP4 covr）**：`ProbeResult` 新增 `cover_audio`，`_find_cover_audio()` 在候选音频里找第一个带 `attached_pic` 的，`(Original)` 优先、其次按体积降序。真封面只存在于 `(Original).mp3` 的 ID3 里，而旧逻辑只看目录图片，所以永远选不到（影响：`packager/src/karaoke_packager/probe.py`、`audio.py`、`build.py`）
+- **视频帧一律不当封面**：`VIDEO_FRAME_HINTS = (title, end, final, karaoke, preview, intro)` 命中即 `-10`，且必须在 `cover`/`album` 加分**之前**判断——`(Title).jpg` 也含 `title`，先加分就排不掉。事故现场：4K 16:9 黑底字幕卡，渲染时字体缺字，两个字全是方框，端侧原样显示成「两张错误图」
+- **目录图片只认明确命名**：stem 精确等于 `cover`/`folder`/`front`/`album`/`artwork`，或包含 `cover`/`album`/`artwork`；其余判负分。宁可没有封面，也不要放错图——放错图比缺图更糟，用户会以为曲库坏了
+- **任何来源统一转 640px 内 JPEG**：`_cover_scale()` 用 `scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease`。**必须显式 `min(640, iw)`**，`scale=640:640` 会把 300×300 源图放大到 640，体积更大还更糊；只缩不裁，1:1 圆角留给端侧 `BoxFit.cover`
+- **`cover_stats` 留痕并接进 CLI**：`from_embedded` / `bytes` 进 `--json` 的 `cover` 段，人读输出多一行「封面：音频内嵌 · 26 KB · <源文件>」；转码失败降级原文件直塞，不让一首歌因为图而没封面（影响：`packager/src/karaoke_packager/cli.py`）
+- **端侧缩略图补 `cacheWidth`**：包内图现在 ≤640，但历史包还有 4K 原图，按原尺寸解码一张约 33MB（影响：`mobile/lib/features/library/library_page.dart`）
+- **真实曲目验证 + `dist` 同步**：`爱一点` 旧包封面字节数与 `(Title).jpg` 完全一致（268910）坐实事故；重打包后 640×640 / 26KB，取自 `(Original).mp3` 内嵌 APIC。模拟器上 泡沫 500×500（源图小于 640 **未被放大**）、爱一点 640×640、退出 640×640，缓存按 size 变化失效并重解；`dist/` 里 泡沫 / 退出 / 爱一点 三个包已换成修正版
+- **自检补封面形状校验**：`verify` 读包内 `cover.*` 宽高（JPEG 扫 SOF / PNG 读 IHDR，不引 Pillow），非方图（比例偏离 1:1 >10%）或任一边 >640px 给 warning。16:9 缩完是 640×360，这是「选错图」唯一稳定的机器可判特征——上游把标题帧直接命名成 `cover.jpg` 时，选择规则会「正确地」选中它，只能靠形状发现（影响：`packager/src/karaoke_packager/verify.py`）
+- 测试：packager 93 → **98 项**（新夹具 `track_dir_embedded_cover` 复刻泡沫事故；视频帧不当封面、只剩标题帧时干脆不出封面、内嵌封面提取、4K 缩到 640 且 <100KB、非方图被自检点名、方图不误报；旧断言「`(Title).jpg` 就是封面」被纠正）（影响：`packager/tests/`；关联：`ADR-016`、`sessions/2026-12-07-cover-source.md`）
+
+### 2026-12-07 · Changed（S3 曲库管理闭环：搜索 / 封面 / 删除 / 坏包提示 / 列表缓存）
+- **`loadAll()` 返回 `LibrarySnapshot { songs, broken }`**：坏包不再静默跳过，带上文件名、体积与人话原因（`missing entry: manifest.json` → 「缺少 manifest.json，不是 kpkg 包」）。顶部横幅「N 个包打不开，已从曲库跳过」，明细里可逐个删除——坏包用户打不开，唯一处置方式就是删掉重下（影响：`data/song_repository.dart`、`features/library/library_page.dart`）
+- **元数据缓存 `kpkg/.library.json`**：键为包文件名，值是 `size + mtime + 元数据 + 封面相对路径`；命中就不打开包。判据用 size **和** mtime 两个：重新打包时 song_id 常常不变，而 `adb push` 会保留原 mtime。缓存损坏/字段缺失/版本不认识一律全量重扫并覆盖写，写失败也不报错（缓存是纯优化）
+- **封面展示**：Rust 新增 `kpkg::extract_cover` / `api::extract_cover`（frb codegen 重生成绑定），扫目录时把包内 `cover.*` 解到 `kpkg/covers/<song_id>.<ext>`，列表 44px 圆角缩略图；无封面或解压失败退回音符图标，**不**把该歌算成坏包
+- **删除歌曲**：长按 → 确认（写明释放体积）→ 删包 + 封面副本 + 缓存条目 + `.imported.json` 映射。顺序是**先删文件再改索引**，与作品相反：曲库索引是从目录派生的，留下孤儿包会让用户再也看不见它
+- **搜索**：歌名 + 歌手，大小写不敏感，空格分词全部命中（「周杰伦 东风」可搜到《东风破》）；纯内存过滤不发请求。统计行在「共 N 首 · X MB」与「匹配 M / N 首」间切换，右侧常驻「长按歌曲可删除」
+- **`KpkgError::Missing` 改携带 `String`**：`read_json` 原来一律报 `"json entry"`，前端只能显示「缺少 json」。现在报真实条目名（影响：`core/src/kpkg.rs`）
+- **抽出共用件**：`core/format.dart`（`formatBytes` / `formatDuration`，曲库与作品同口径）、`data/safe_name.dart`（导入服务 `export` 它，旧调用方不变）、`data/imported_index.dart`（导入服务与曲库删除共用 `.imported.json`）
+- 测试：Flutter 149 → **177 项**（`song_repository_test` 新增 14、`library_page_test` 新增 14）；`cargo test` 23 → **25 项**（封面提取 2）
+- 模拟器端到端：4 首列出且封面正常 → 搜 `demo` 只剩一首 → 清空恢复 → 长按删 Demo Song（释放 162 KB、统计同步）→ 放入 3 个坏包重启见横幅与明细 → 明细内删一个 → `.library.json` 4 条且封面 mtime 多次重启不变（缓存命中）（影响：文档；关联：`ADR-015`、`sessions/2026-12-07-library-s3.md`）
+- **已知限制**：跨目录同名文件仍误标「已在本地」（`.imported.json` 键是远端文件名，未改成相对路径）；首次扫描仍是全量解包（50 首约 650ms）
+
 ### 2026-12-07 · Changed（WebDAV 导入页支持进子目录 + 面包屑）
 - **`WebDavClient.list({String? path})` 支持目录参数**：`path` 是相对 `baseUrl` 的路径（`流行/周杰伦`），用 `Uri.replace(pathSegments:)` 逐段编码，不用字符串拼接——目录名带空格、`#`、`%` 时拼接会被当成 URL 语法（`#` 之后整段变 fragment，请求打到上一级）。同时拒绝 `..` 越过 `baseUrl`（影响：`data/webdav_client.dart`、`features/library/import_page.dart`）
 - **子目录与 kpkg 混排**：目录在前（文件夹图标 + 箭头），文件在后，名字比较忽略大小写；非 `.kpkg` 文件不占行，末尾折成「另有 N 个非 .kpkg 文件未列出」。原来把目录整个滤掉，真实曲库按语言/歌手分文件夹放时列表直接空白，只能回去改设置里的地址——把「浏览」推给配置是设计错位

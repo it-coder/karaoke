@@ -17,3 +17,13 @@
 - `2026-12-01-webdav-import.md` — WebDAV 导入通道：配置页、PROPFIND 列目录、整包下载与错误分类；含 release 包在模拟器上的端到端验证与三个缺陷修复（L2）
 - `2026-12-01-vocal-guide.md` — 原唱（导唱）轨：kpkg 双轨化，`(Original)` 选源、AAC 转码与两轨对齐硬校验（L2）
 - `2026-12-01-media3-playback.md` — 音频底座换 media3 ExoPlayer：双实例切轨、进度同源、采集时间基、CPU 48%→7~20%；含 exFAT 上 AppleDouble 破坏构建的排查与构建目录迁移（L2）
+- `2026-12-03-recording-review.md` — 演唱录音落盘与结束试听（P0 + P0.5）（L2）
+- `2026-12-03-offline-mix.md` — 离线混音 P1a：解码 + 对齐 + 相加，输出 WAV（L2）
+- `2026-12-03-aac-encode.md` — 离线混音 P1b：WAV → AAC，成品降到 1/7（L2）
+- `2026-12-03-device-test.md` — 真机打包测试（荣耀 9X）与 AAC 伪帧修复（L2）
+- `2026-12-04-works-p2.md` — 作品化 P2：保存、评级、我的作品（L2）
+- `2026-12-04-dual-track.md` — 一条作品两条音轨（P2.1）：保存时不选、回放时切（L2）
+- `2026-12-04-readme-documentation.md` — 补全各子工程 README（本地编译 + 使用手册）（L1）
+- `2026-12-07-webdav-browse.md` — WebDAV 目录浏览：子目录混排 + 面包屑（L2）
+- `2026-12-07-library-s3.md` — S3 曲库管理闭环：搜索 / 封面 / 删除 / 坏包 / 缓存（L2）
+- `2026-12-07-cover-source.md` — 封面来源修正：视频标题帧 → 音频内嵌封面（L2）

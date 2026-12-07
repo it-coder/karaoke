@@ -254,3 +254,94 @@ def test_unaligned_package_is_rejected(track_dir_shifted_lyrics, tmp_path):
     assert not report.ok
     assert any("不同源" in error for error in report.errors), report.errors
     assert report.info["align_head_share"] < 0.4
+
+
+def _jpeg_size(data: bytes, tmp_path):
+    """用 ffprobe 读图片尺寸，避免给打包器引入 Pillow 依赖。"""
+    import subprocess
+
+    path = tmp_path / "probe.jpg"
+    path.write_bytes(data)
+    proc = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height",
+            "-of", "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    width, height = proc.stdout.strip().split(",")[:2]
+    return int(width), int(height)
+
+
+def test_cover_extracted_from_embedded_audio(track_dir_embedded_cover, tmp_path):
+    result = _build(track_dir_embedded_cover, tmp_path)
+    with zipfile.ZipFile(result.output) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        data = archive.read(manifest["files"]["cover"])
+
+    assert manifest["files"]["cover"] == "cover.jpg"
+    assert result.cover_stats["from_embedded"] is True
+    # 内嵌图 300×300，不该被放大；同时必须真的解出图而不是空文件。
+    assert _jpeg_size(data, tmp_path) == (300, 300)
+
+
+def test_cover_is_downscaled_to_640(track_dir, tmp_path):
+    """4K 视频帧 / PNG 原图不该原样进包：列表缩略图只有 44px。"""
+    import subprocess
+
+    big = tmp_path / "big-cover.png"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=0x334455:s=3840x2160:d=1",
+            "-frames:v", "1", str(big),
+        ],
+        check=True,
+    )
+    inputs = probe(track_dir, cover=big)
+    result = build_kpkg(inputs, tmp_path / "big.kpkg")
+    with zipfile.ZipFile(result.output) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        data = archive.read(manifest["files"]["cover"])
+
+    assert manifest["files"]["cover"] == "cover.jpg"
+    width, height = _jpeg_size(data, tmp_path)
+    assert max(width, height) == 640
+    assert result.cover_stats["bytes"] < 100_000
+
+
+def test_verify_warns_on_non_square_cover(track_dir, tmp_path):
+    """16:9 的图缩完仍是 640×360——这是「选错图」最硬的机器可判特征（ADR-016）。"""
+    import subprocess
+
+    wide = tmp_path / "wide-frame.png"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=0x000000:s=3840x2160:d=1",
+            "-frames:v", "1", str(wide),
+        ],
+        check=True,
+    )
+    inputs = probe(track_dir, cover=wide)
+    result = build_kpkg(inputs, tmp_path / "wide.kpkg")
+
+    report = verify_kpkg(result.output)
+
+    assert report.info["cover_size"] == "640x360"
+    assert any("不是方图" in warning for warning in report.warnings), report.warnings
+
+
+def test_verify_accepts_square_cover(track_dir_embedded_cover, tmp_path):
+    """300×300 的内嵌专辑图不该被误报。"""
+    result = _build(track_dir_embedded_cover, tmp_path)
+
+    report = verify_kpkg(result.output)
+
+    assert report.info["cover_size"] == "300x300"
+    assert not any("封面" in warning for warning in report.warnings), report.warnings

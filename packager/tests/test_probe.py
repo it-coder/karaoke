@@ -11,7 +11,7 @@ def test_picks_stems_lyrics_and_cover(track_dir):
     assert inputs.selection == "clean"
     assert inputs.vocals.name == "lead_vocals.flac"
     assert inputs.lrc.suffix == ".lrc"
-    assert inputs.cover is not None and inputs.cover.name == "title.jpg"
+    assert inputs.cover is not None and inputs.cover.name == "cover.jpg"
     assert inputs.duration_ms == pytest.approx(5000, abs=120)
     assert inputs.lyrics.mode == "word"
 
@@ -85,9 +85,18 @@ def test_lyrics_dir_wins_over_stale_root_copy(track_dir_upstream):
     assert any("内容不同" in w for w in inputs.warnings)
 
 
-def test_title_cover_beats_end_cover(track_dir_upstream):
+def test_video_frames_are_not_covers(track_dir_upstream):
+    """`(Title).jpg` / `(End).jpg` 是视频帧，不是封面：宁可没有图也不要放错图。"""
     inputs = probe(track_dir_upstream)
-    assert "(Title)" in inputs.cover.name
+    assert inputs.cover is None
+    assert inputs.cover_audio is None
+
+
+def test_embedded_cover_found_when_only_video_frames_exist(track_dir_embedded_cover):
+    inputs = probe(track_dir_embedded_cover)
+    assert inputs.cover is None
+    assert inputs.cover_audio is not None
+    assert inputs.cover_audio.name.endswith("(Original).mp3")
 
 
 def test_lead_vocals_preferred_in_upstream_layout(track_dir_upstream):
