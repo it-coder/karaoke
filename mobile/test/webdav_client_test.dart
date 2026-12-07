@@ -162,6 +162,124 @@ void main() {
     });
   });
 
+  group('WebDavClient.list 目录参数', () {
+    test('path 拼到 baseUrl 之后，中文段被百分号编码', () async {
+      Uri? requested;
+      final server = await _startServer((request) async {
+        requested = request.uri;
+        await request.drain<void>();
+        await _write(request, 207, _multiStatus([]));
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = WebDavClient(settings: _settings(server.port));
+      await client.list(path: '流行/周杰伦');
+      client.close();
+
+      expect(requested!.pathSegments, ['karaoke', '流行', '周杰伦']);
+      // 原始 path 必须仍是编码形态，否则空格/中文会以非法字符发出去。
+      expect(requested!.path, contains('%E6%B5%81%E8%A1%8C'));
+    });
+
+    test('目录与文件混排，目录在前，名字忽略大小写排序', () async {
+      final server = await _startServer((request) async {
+        await request.drain<void>();
+        await _write(
+          request,
+          207,
+          _multiStatus([
+            _dirResponse('/karaoke/'),
+            _fileResponse('/karaoke/beta.kpkg', size: 10),
+            _dirResponse('/karaoke/Zebra/'),
+            _dirResponse('/karaoke/apple/'),
+            _fileResponse('/karaoke/Alpha.kpkg', size: 20),
+          ]),
+        );
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = WebDavClient(settings: _settings(server.port));
+      final entries = await client.list();
+      client.close();
+
+      expect(
+        entries.map((e) => '${e.isCollection ? 'D' : 'F'}:${e.name}'),
+        ['D:apple', 'D:Zebra', 'F:Alpha.kpkg', 'F:beta.kpkg'],
+      );
+    });
+
+    test('服务端返回不带前导斜杠的相对 href 也能落到当前目录', () async {
+      // 少了尾斜杠作解析基准，`a.kpkg` 会被解析成 /karaoke/a.kpkg，
+      // 目录名整段丢失——下载地址就会指向不存在的文件。
+      final server = await _startServer((request) async {
+        await request.drain<void>();
+        await _write(
+          request,
+          207,
+          _multiStatus([
+            _fileResponse('a.kpkg', size: 7),
+            _dirResponse('sub/'),
+          ]),
+        );
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = WebDavClient(settings: _settings(server.port));
+      final entries = await client.list(path: '流行');
+      client.close();
+
+      expect(entries, hasLength(2));
+      // 目录排在前，所以 sub/ 先出现；两者都必须带完整的 `流行/` 前缀。
+      expect(
+        entries.map((e) => e.uri.path),
+        ['/karaoke/%E6%B5%81%E8%A1%8C/sub/', '/karaoke/%E6%B5%81%E8%A1%8C/a.kpkg'],
+      );
+    });
+
+    test('`..` 不会越过 baseUrl，`.` 与空段被忽略', () {
+      expect(WebDavClient.splitPath('../..'), isEmpty);
+      expect(WebDavClient.splitPath('流行/../摇滚'), ['摇滚']);
+      expect(WebDavClient.splitPath('/流行//周杰伦/'), ['流行', '周杰伦']);
+      expect(WebDavClient.splitPath('.'), isEmpty);
+      expect(WebDavClient.splitPath(null), isEmpty);
+    });
+
+    test('path 里的 .. 实际请求仍停在配置目录内', () async {
+      String? requestedPath;
+      final server = await _startServer((request) async {
+        requestedPath = request.uri.path;
+        await request.drain<void>();
+        await _write(request, 207, _multiStatus([]));
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = WebDavClient(settings: _settings(server.port));
+      await client.list(path: '../../../etc');
+      client.close();
+
+      // `..` 全部被吃掉，只剩 etc，仍然挂在 /karaoke 下面。
+      expect(requestedPath, '/karaoke/etc');
+    });
+
+    test('目录名带空格与 # 时按路径段编码，不当作 URL 语法', () async {
+      Uri? requested;
+      final server = await _startServer((request) async {
+        requested = request.uri;
+        await request.drain<void>();
+        await _write(request, 207, _multiStatus([]));
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = WebDavClient(settings: _settings(server.port));
+      await client.list(path: 'New Songs #1');
+      client.close();
+
+      // 字符串拼接会把 #1 变成 fragment，请求实际打到 /karaoke/New Songs。
+      expect(requested!.fragment, isEmpty);
+      expect(requested!.pathSegments.last, 'New Songs #1');
+    });
+  });
+
   group('WebDavClient 错误分类', () {
     Future<WebDavErrorKind> kindFor(int status) async {
       final server = await _startServer((request) async {

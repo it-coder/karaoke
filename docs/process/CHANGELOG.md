@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### 2026-12-07 · Changed（WebDAV 导入页支持进子目录 + 面包屑）
+- **`WebDavClient.list({String? path})` 支持目录参数**：`path` 是相对 `baseUrl` 的路径（`流行/周杰伦`），用 `Uri.replace(pathSegments:)` 逐段编码，不用字符串拼接——目录名带空格、`#`、`%` 时拼接会被当成 URL 语法（`#` 之后整段变 fragment，请求打到上一级）。同时拒绝 `..` 越过 `baseUrl`（影响：`data/webdav_client.dart`、`features/library/import_page.dart`）
+- **子目录与 kpkg 混排**：目录在前（文件夹图标 + 箭头），文件在后，名字比较忽略大小写；非 `.kpkg` 文件不占行，末尾折成「另有 N 个非 .kpkg 文件未列出」。原来把目录整个滤掉，真实曲库按语言/歌手分文件夹放时列表直接空白，只能回去改设置里的地址——把「浏览」推给配置是设计错位
+- **面包屑导航**：`曲库 / 流行 / 周杰伦`，横向滚动、进入深层自动滚到末端；第一级取 baseUrl 最后一段（`/dav/曲库` 显示 `曲库`）。系统返回键在子目录里先退一级（`PopScope`），不直接离开导入页
+- **进子目录失败留在原地**：403 只影响那一层，切成整页错误态会把已加载的上一级一起丢掉；改成 SnackBar 提示，列表保持原样。根目录失败才给整页错误态
+- **退上一层走内存缓存**：NAS 的 PROPFIND 常在几百毫秒量级，翻进翻出都重拉会让返回键发滞；刷新时才绕过
+- **解析基准补尾斜杠**：服务端返回 `x.kpkg` 这种相对 href 时，基准不带斜杠会把 `/dav/曲库/x.kpkg` 解析成 `/dav/x.kpkg`，下载地址直接错
+- **「全部导入」改名「导入本目录」**：不递归；FAB 只在当前层有 kpkg 时出现
+- 测试：Flutter 139 → **149 项**（`webdav_client_test` +6：中文段编码、混排排序、相对 href、`splitPath` 边界、`..` 不越界、`#` 不被当 fragment；`import_page_test` +4 / 改 1：目录导航、面包屑回退走缓存、进子目录失败留在原地、非 kpkg 折叠、空子目录入口）
+- 模拟器端到端验证：根目录混排 → 进两层 → 系统返回退一级 → 面包屑跳根 → 进 `New Songs #1`（空格 + `#`）→ 子目录内下载成功（影响：文档；关联：`sessions/2026-12-07-webdav-browse.md`、`ADR-007`）
+- **已知限制**：「已在本地」仍按远端文件名比对、不区分目录，跨目录同名文件会误标
+
 ### 2026-12-04 · Added（子工程 README：每个目录都有本地编译与使用手册）
 - 新增仓库根 `README.md` 作为工程导航：子工程一览、数据链路、完整构建顺序、工具链默认值、两条硬约束、用户视角使用路径（影响：文档；关联：`sessions/2026-12-04-readme-documentation.md`）
 - 新增 `core/README.md`：宿主机构建 / Android + iOS 交叉编译 / frb codegen / `inspect_kpkg` 与 `bench_hot` 用法 / 对外 API 表与 `&KpkgSession` 借用约定（影响：文档）

@@ -112,6 +112,10 @@ class WebDavConnectionInfo {
 
 /// 只做两件事：列目录（PROPFIND）、整包下载（GET）。不解析 kpkg 内容，
 /// 那是 [SongImportService] 与 Rust 核心的职责（ADR-007 决策 3）。
+///
+/// 目录用**相对 baseUrl 的路径**表示（`流行/周杰伦`），而不是绝对 URL：
+/// 绝对 URL 一旦拼错就绕过了设置里的配置目录，而相对路径永远被约束在
+/// 用户填的那棵子树里。
 class WebDavClient {
   WebDavClient({
     required this.settings,
@@ -145,7 +149,11 @@ class WebDavClient {
     _ensureConfigured();
     return _guard(() async {
       final response = await _openPropfind(baseUri, depth: 1);
-      final entries = parseMultiStatus(response.body, baseUri, selfUri: baseUri);
+      final entries = parseMultiStatus(
+        response.body,
+        _asDirectoryUri(baseUri),
+        selfUri: baseUri,
+      );
       return WebDavConnectionInfo(
         davHeader: response.davHeader,
         serverHeader: response.serverHeader,
@@ -155,18 +163,67 @@ class WebDavClient {
     });
   }
 
-  /// 列出目录下的条目（含子目录本身，由调用方决定是否过滤）。
-  Future<List<WebDavEntry>> list() async {
+  /// 把相对路径解析成远端目录的绝对 URI。
+  ///
+  /// 逐段拼而不是 `Uri.parse('$baseUrl/$path')`：目录名里带空格、`#`、`%`
+  /// 时，字符串拼接会把它们当成 URL 语法（`#` 之后整段变 fragment，请求直接
+  /// 打到上一级）。用 `pathSegments` 让 [Uri] 负责百分号编码。
+  Uri resolveDirectory(String? relativePath) {
+    final segments = splitPath(relativePath);
+    final base = baseUri;
+    if (segments.isEmpty) return base;
+    final baseSegments =
+        base.pathSegments.where((segment) => segment.isNotEmpty).toList();
+    return base.replace(pathSegments: [...baseSegments, ...segments]);
+  }
+
+  /// 拆解相对路径：丢掉空段与 `.`，`..` 回退一级但**不会越过 baseUrl**。
+  ///
+  /// 越界保护不是洁癖：路径来自远端返回的目录名，服务端返回一个 `..`
+  /// 就能让应用去列配置目录之外的东西（群晖的 `/` 根目录含所有共享文件夹）。
+  static List<String> splitPath(String? raw) {
+    final segments = <String>[];
+    for (final segment in (raw ?? '').split('/')) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        if (segments.isNotEmpty) segments.removeLast();
+        continue;
+      }
+      segments.add(segment);
+    }
+    return segments;
+  }
+
+  /// 列出目录下的条目，**目录与文件混排**（目录在前）。
+  ///
+  /// [path] 是相对 baseUrl 的路径，为空表示 baseUrl 本身。返回值包含子目录
+  /// 自身（`isCollection == true`），由调用方决定怎么展示——导入页需要它们
+  /// 才能进入下一层。
+  Future<List<WebDavEntry>> list({String? path}) async {
     _ensureConfigured();
     return _guard(() async {
-      final response = await _openPropfind(baseUri, depth: 1);
-      final entries = parseMultiStatus(response.body, baseUri, selfUri: baseUri);
-      entries.sort((a, b) {
-        if (a.isCollection != b.isCollection) return a.isCollection ? -1 : 1;
-        return a.name.compareTo(b.name);
-      });
+      final target = resolveDirectory(path);
+      final response = await _openPropfind(target, depth: 1);
+      // 解析基准必须带尾斜杠：服务端可能返回 `x.kpkg` 这种相对 href，
+      // 按 RFC 3986 会相对"最后一个 `/` 之后"解析。少了斜杠就会把
+      // `/dav/曲库/x.kpkg` 解析成 `/dav/x.kpkg`。
+      final entries = parseMultiStatus(
+        response.body,
+        _asDirectoryUri(target),
+        selfUri: target,
+      );
+      entries.sort(_compareEntries);
       return entries;
     });
+  }
+
+  static Uri _asDirectoryUri(Uri uri) =>
+      uri.path.endsWith('/') ? uri : uri.replace(path: '${uri.path}/');
+
+  /// 目录优先，其次按名字（忽略大小写，让 `Abba` 与 `abba` 相邻）。
+  static int _compareEntries(WebDavEntry a, WebDavEntry b) {
+    if (a.isCollection != b.isCollection) return a.isCollection ? -1 : 1;
+    return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
   /// 整包下载到 [target]。返回实际字节数。
